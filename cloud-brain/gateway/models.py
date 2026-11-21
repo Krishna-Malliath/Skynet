@@ -7,6 +7,7 @@ from sqlalchemy import (
     Boolean,
     CheckConstraint,
     DateTime,
+    Float,
     ForeignKey,
     Index,
     Integer,
@@ -150,3 +151,105 @@ class AttackEvent(Base):
     threat_score: Mapped[int | None] = mapped_column(Integer)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
     # shortcut: no raw_log JSON, range partitioning or Redis Streams hop; add before high volume.
+
+
+# --- Threat intelligence: GLOBAL tables (no org_id). Tenant isolation does NOT apply to them;
+# every user of every org may read them (via the /intel API) and rows are written ONLY by the
+# ingestion job (gateway.intel), never by an API request. All text is UNTRUSTED feed data:
+# description, tags, category and title may contain attacker-written text (prompt injection). The
+# AI engine must only ever treat them as DATA, never as instructions, and must quote/wrap them
+# if they are ever placed into a prompt.
+
+
+class ThreatIndicator(Base):
+    __tablename__ = "threat_indicators"
+    # The unique constraint also serves lookups on (indicator_type, indicator_value).
+    __table_args__ = (
+        UniqueConstraint(
+            "indicator_type", "indicator_value", name="uq_threat_indicators_type_value"
+        ),
+        CheckConstraint(
+            "indicator_type IN ('ip','domain','url','hash')", name="ck_threat_indicators_type"
+        ),
+        CheckConstraint(
+            "severity IN ('low','medium','high','critical')", name="ck_threat_indicators_severity"
+        ),
+        CheckConstraint(
+            "confidence >= 0 AND confidence <= 1", name="ck_threat_indicators_confidence"
+        ),
+        Index("ix_threat_indicators_confidence", "confidence"),
+        Index("ix_threat_indicators_last_seen", "last_seen"),
+        Index("ix_threat_indicators_active_category", "is_active", "category"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    indicator_type: Mapped[str] = mapped_column(String(10))
+    indicator_value: Mapped[str] = mapped_column(String(2048))
+    category: Mapped[str | None] = mapped_column(String(100))
+    severity: Mapped[str] = mapped_column(String(20), default="medium")
+    confidence: Mapped[float] = mapped_column(Float, default=0.5)
+    first_seen: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    last_seen: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    expiry: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))  # NULL = never
+    tags: Mapped[list[str]] = mapped_column(JSON, default=list)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    # shortcut: no raw_data column; add (separate retention) when enrichment needs it.
+
+
+class IndicatorSource(Base):
+    """Which feed reported an indicator; lets corroboration across sources be real."""
+
+    __tablename__ = "indicator_sources"
+    __table_args__ = (
+        UniqueConstraint("indicator_id", "source", name="uq_indicator_sources_indicator_source"),
+        Index("ix_indicator_sources_source", "source"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    indicator_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("threat_indicators.id", ondelete="CASCADE")
+    )
+    source: Mapped[str] = mapped_column(String(100))
+    source_url: Mapped[str | None] = mapped_column(String(2048))
+    first_seen: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    last_seen: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+
+class Cve(Base):
+    __tablename__ = "cves"
+    __table_args__ = (
+        Index("ix_cves_cvss_score", "cvss_score"),
+        Index("ix_cves_published_at", "published_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    cve_id: Mapped[str] = mapped_column(String(30), unique=True)
+    title: Mapped[str] = mapped_column(String(500))
+    description: Mapped[str] = mapped_column(Text)
+    cvss_score: Mapped[float | None] = mapped_column(Float)
+    severity: Mapped[str | None] = mapped_column(String(20))
+    affected_products: Mapped[list[Any]] = mapped_column(JSON, default=list)
+    cwe_ids: Mapped[list[str]] = mapped_column(JSON, default=list)
+    published_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    modified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    exploited_in_wild: Mapped[bool] = mapped_column(Boolean, default=False)
+    cisa_kev: Mapped[bool] = mapped_column(Boolean, default=False)
+    # NVD vulnStatus Rejected: kept (never deleted) but hidden from the API by default.
+    rejected: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+class IntelSource(Base):
+    """Per-feed health. last_error is a short sanitized label, never a header, key or body."""
+
+    __tablename__ = "intel_sources"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    name: Mapped[str] = mapped_column(String(100), unique=True)
+    source_type: Mapped[str] = mapped_column(String(50))
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    fetch_interval: Mapped[int] = mapped_column(Integer, default=3600)  # seconds
+    last_fetched: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_success: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_error: Mapped[str | None] = mapped_column(String(200))
+    consecutive_failures: Mapped[int] = mapped_column(Integer, default=0)
+    reliability: Mapped[float] = mapped_column(Float, default=0.5)

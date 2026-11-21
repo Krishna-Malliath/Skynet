@@ -37,7 +37,27 @@ class Settings(BaseSettings):
     sensor_max_body_bytes: int = Field(default=1_048_576, ge=1024, le=5_242_880)  # events cap
     sensor_body_timeout_seconds: int = Field(default=10, ge=1, le=60)  # whole body read
     sensor_events_per_day: int = Field(default=200_000, ge=1, le=100_000_000)  # per asset
+    # Threat-intel ingestion (job only). Optional key, sent ONLY in the NVD request header.
+    nvd_api_key: SecretStr | None = None
+    intel_max_rows_per_run: int = Field(default=50_000, ge=1, le=1_000_000)  # all feeds together
+    intel_max_response_bytes: int = Field(default=8_388_608, ge=1024, le=67_108_864)  # per fetch
+    intel_http_timeout_seconds: int = Field(default=20, ge=1, le=120)  # connect/read, per fetch
+    intel_fetch_deadline_seconds: int = Field(default=60, ge=5, le=600)  # wall clock per fetch
+    # Extra domains/IPs (env: comma-separated) that may never become indicators; subdomains too.
+    protected_domains: Annotated[list[str], NoDecode] = Field(default_factory=list)
     jwt_ttl_minutes: int = Field(default=15, ge=1, le=60)  # security-architecture doc: 15 min
+
+    @field_validator("nvd_api_key", mode="before")
+    @classmethod
+    def _blank_key_is_none(cls, v: Any) -> Any:
+        return None if v is None or (isinstance(v, str) and not v.strip()) else v
+
+    @field_validator("protected_domains", mode="before")
+    @classmethod
+    def _split_protected(cls, v: Any) -> Any:
+        if isinstance(v, str):
+            v = v.split(",")
+        return [p.strip().lower().rstrip(".") for p in v if p.strip()] if isinstance(v, list) else v
 
     @field_validator("trusted_proxies", mode="before")
     @classmethod

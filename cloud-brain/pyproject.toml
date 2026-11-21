@@ -5,18 +5,18 @@ requires-python = ">=3.11"
 dependencies = [
     "fastapi", "uvicorn", "pydantic-settings",
     "sqlalchemy>=2.0", "alembic", "argon2-cffi", "pyjwt",
-    "pyotp", "cryptography", "redis", "psycopg[binary]",
+    "pyotp", "cryptography", "redis", "psycopg[binary]", "httpx",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest", "httpx", "ruff", "mypy", "fakeredis"]
+dev = ["pytest", "ruff", "mypy", "fakeredis"]
 
 [build-system]
 requires = ["setuptools"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-packages = ["gateway"]
+packages = ["gateway", "gateway.intel"]
 
 [tool.ruff]
 line-length = 100

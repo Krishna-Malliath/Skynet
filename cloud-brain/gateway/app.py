@@ -9,6 +9,7 @@ from sqlalchemy.orm import sessionmaker
 from gateway.assets import router as assets_router
 from gateway.auth import router as auth_router
 from gateway.events import router as events_router
+from gateway.intel.api import router as intel_router
 from gateway.ratelimit import RateLimiter, RateLimitUnavailable
 from gateway.sensor import router as sensor_router
 from gateway.settings import Settings
@@ -51,6 +52,7 @@ def create_app(settings: Settings | None = None, limiter: RateLimiter | None = N
     app.include_router(assets_router)
     app.include_router(sensor_router)
     app.include_router(events_router)
+    app.include_router(intel_router)
 
     @app.get("/healthz")
     def healthz() -> dict[str, str]:

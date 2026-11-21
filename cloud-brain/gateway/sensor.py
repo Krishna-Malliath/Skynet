@@ -6,7 +6,6 @@ per event/heartbeat, and never payloads, keys or request bodies.
 """
 
 import asyncio
-import re
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
@@ -34,20 +33,13 @@ from gateway.models import Asset, AttackEvent, Organization
 from gateway.ratelimit import _canon, client_ip
 from gateway.security import hash_sensor_key
 from gateway.settings import Settings
+from gateway.textclean import clean as _clean
 
 router = APIRouter(prefix="/sensor", tags=["sensor"])
 
 MAX_FUTURE = timedelta(minutes=5)
 MAX_AGE = timedelta(days=7)
 HEARTBEAT_MAX_BYTES = 4096
-# C0/C1 controls, NUL, lone surrogates, zero-width, bidi and line/paragraph separators
-_CTRL = re.compile(
-    "[\x00-\x1f\x7f-\x9f\ud800-\udfff\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]"
-)
-
-
-def _clean(v: Any) -> Any:
-    return _CTRL.sub("", v) if isinstance(v, str) else v
 
 
 def _snippet(v: Any) -> Any:
