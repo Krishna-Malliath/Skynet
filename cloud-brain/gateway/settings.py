@@ -1,8 +1,10 @@
-from typing import Self
+import ipaddress
+from typing import Annotated, Any, Self
+from urllib.parse import urlsplit
 
 from cryptography.fernet import Fernet
-from pydantic import Field, SecretStr, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
 class Settings(BaseSettings):
@@ -16,7 +18,37 @@ class Settings(BaseSettings):
     database_url: SecretStr  # embeds the DB password; read only at engine creation
     # Required Fernet key (AES-128-CBC + HMAC) that encrypts TOTP secrets at rest.
     mfa_encryption_key: SecretStr = Field(min_length=32)
+    # Rate-limit store; the password lives inside the URL (redis://:pw@host:6379/0).
+    redis_url: SecretStr
+    # Proxies in front of the app whose X-Forwarded-For entries are trusted (0 = ignore header).
+    trusted_proxy_hops: int = Field(default=0, ge=0, le=5)
+    # CIDRs of those proxies (env: comma-separated). X-Forwarded-For is honored only when the
+    # direct peer is inside one; empty = never trust it.
+    trusted_proxies: Annotated[list[str], NoDecode] = Field(default_factory=list)
+    rate_ip_per_minute: int = Field(default=10, ge=1, le=1000)  # all attempts, per IP/endpoint
+    rate_fail_limit: int = Field(default=5, ge=1, le=1000)  # FAILED attempts per account
+    rate_fail_window_seconds: int = Field(default=900, ge=60, le=86_400)
     jwt_ttl_minutes: int = Field(default=15, ge=1, le=60)  # security-architecture doc: 15 min
+
+    @field_validator("trusted_proxies", mode="before")
+    @classmethod
+    def _split_proxies(cls, v: Any) -> Any:
+        if isinstance(v, str):
+            return [p.strip() for p in v.split(",") if p.strip()]
+        return v
+
+    @model_validator(mode="after")
+    def _valid_proxies(self) -> Self:
+        for cidr in self.trusted_proxies:
+            try:
+                net = ipaddress.ip_network(cidr, strict=False)
+            except ValueError:
+                raise ValueError(f"trusted_proxies entry is not a CIDR: {cidr!r}") from None
+            if net.prefixlen == 0:
+                raise ValueError(f"trusted_proxies entry trusts every address: {cidr!r}")
+        if self.trusted_proxy_hops > 0 and not self.trusted_proxies:
+            raise ValueError("trusted_proxy_hops > 0 requires trusted_proxies")
+        return self
 
     @model_validator(mode="after")
     def _no_placeholder_secret(self) -> Self:
@@ -33,4 +65,14 @@ class Settings(BaseSettings):
             Fernet(key)
         except ValueError:
             raise ValueError("mfa_encryption_key is not a valid Fernet key") from None
+        return self
+
+    @model_validator(mode="after")
+    def _valid_redis_url(self) -> Self:
+        raw = self.redis_url.get_secret_value()
+        url = urlsplit(raw)
+        if url.scheme not in ("redis", "rediss") or not url.hostname:
+            raise ValueError("redis_url must be a redis:// or rediss:// URL with a host")
+        if self.env != "dev" and (not url.password or "change_me" in raw.lower()):
+            raise ValueError("redis_url needs a real password outside dev")
         return self

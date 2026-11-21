@@ -1,17 +1,19 @@
 import os
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
+import fakeredis
 import pytest
 from cryptography.fernet import Fernet
 from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
-from pydantic import SecretStr
 from sqlalchemy.orm import Session
 
 from gateway.app import create_app
 from gateway.auth import Principal, TenantScope, get_scope, require_role
 from gateway.models import Base, Organization, User
+from gateway.ratelimit import RateLimiter
 from gateway.security import hash_password
 from gateway.settings import Settings
 
@@ -21,26 +23,43 @@ TEST_PASSWORD = "synthetic-Passw0rd-for-tests"  # noqa: S105
 TEST_MFA_KEY = Fernet.generate_key().decode()  # random per run, synthetic
 os.environ.setdefault("SKYNET_JWT_SECRET", TEST_SECRET)
 os.environ.setdefault("SKYNET_MFA_ENCRYPTION_KEY", TEST_MFA_KEY)
+PEER = "192.0.2.10"
+TEST_REDIS_URL = "redis://:synthetic-redis-pass@localhost:6379/0"  # fake; never connected
+os.environ.setdefault("SKYNET_REDIS_URL", TEST_REDIS_URL)
 os.environ.setdefault("SKYNET_DATABASE_URL", "sqlite:///./unused-test.db")  # lazy, never opened
 
 
 class World:
-    def __init__(self, app: FastAPI, client: TestClient, settings: Settings) -> None:
+    def __init__(
+        self,
+        app: FastAPI,
+        client: TestClient,
+        settings: Settings,
+        redis: "fakeredis.FakeRedis | None" = None,
+        server: "fakeredis.FakeServer | None" = None,
+    ) -> None:
         self.app, self.client, self.settings = app, client, settings
+        self.redis, self.server = redis, server
 
     def db(self) -> Session:
         session: Session = self.app.state.session_factory()
         return session
 
 
-@pytest.fixture
-def world(tmp_path: Path) -> Iterator[World]:
-    settings = Settings(
-        jwt_secret=SecretStr(TEST_SECRET),
-        mfa_encryption_key=SecretStr(TEST_MFA_KEY),
-        database_url=SecretStr(f"sqlite:///{tmp_path / 't.db'}"),
+def _build(tmp_path: Path, **limits: Any) -> Iterator[World]:
+    settings = Settings.model_validate(
+        {
+            "jwt_secret": TEST_SECRET,
+            "mfa_encryption_key": TEST_MFA_KEY,
+            "database_url": f"sqlite:///{tmp_path / 't.db'}",
+            "redis_url": TEST_REDIS_URL,
+            **limits,
+        }
     )
-    app = create_app(settings)
+    server = fakeredis.FakeServer()
+    redis = fakeredis.FakeRedis(server=server, decode_responses=True)
+    app = create_app(settings, RateLimiter(redis, TEST_SECRET.encode()))
+    app.state.ready_ttl = 0  # no readiness caching unless a test opts in
     Base.metadata.create_all(app.state.engine)
 
     @app.get("/t/users")
@@ -53,7 +72,8 @@ def world(tmp_path: Path) -> Iterator[World]:
     def t_admin(p: Principal = admin_dep) -> dict[str, str]:
         return {"role": p.role}
 
-    w = World(app, TestClient(app), settings)
+    client = TestClient(app, client=(PEER, 50000))  # a real IP, so proxy trust can be tested
+    w = World(app, client, settings, redis, server)
     with w.db() as db:
         pw = hash_password(TEST_PASSWORD)
         org_a = Organization(name="Org A", slug="org-a")
@@ -68,8 +88,22 @@ def world(tmp_path: Path) -> Iterator[World]:
             ]
         )
         db.commit()
-    yield w
+    with pytest.MonkeyPatch.context() as mp:  # fakeredis does not report a Redis >= 7 by default
+        mp.setattr(redis, "info", lambda *a, **k: {"redis_version": "7.2.0"})
+        yield w
     app.state.engine.dispose()
+
+
+@pytest.fixture
+def world(tmp_path: Path) -> Iterator[World]:
+    """Permissive limits (fake Redis) so unrelated tests never trip the limiter."""
+    yield from _build(tmp_path, rate_ip_per_minute=1000, rate_fail_limit=1000)
+
+
+@pytest.fixture
+def rl_world(tmp_path: Path) -> Iterator[World]:
+    """Default (production) limits: 10/min/IP, 5 failed/15 min/account."""
+    yield from _build(tmp_path)
 
 
 def login(w: World, email: str, password: str = TEST_PASSWORD) -> str:

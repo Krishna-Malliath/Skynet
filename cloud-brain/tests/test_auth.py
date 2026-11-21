@@ -1,10 +1,13 @@
 import uuid
+from pathlib import Path
 
 import jwt
 import pytest
+from fastapi.testclient import TestClient
 from pydantic import SecretStr, ValidationError
-from sqlalchemy import select
+from sqlalchemy import create_engine, select
 
+from gateway.app import create_app
 from gateway.auth import TenantScope
 from gateway.models import AuditLog, Organization, User
 from gateway.security import create_token
@@ -211,3 +214,37 @@ def test_oversized_login_fields_rejected_not_500(world: World) -> None:
         "/auth/login", json={"email": "admin@a.test", "password": "x" * 257}
     )
     assert long_email.status_code == long_pw.status_code == 422
+
+
+def test_readyz_ok(world: World) -> None:
+    r = world.client.get("/readyz")
+    assert r.status_code == 200 and r.json() == {"status": "ok"}
+
+
+def test_readyz_503_when_redis_down(world: World) -> None:
+    assert world.server is not None
+    world.server.connected = False
+    r = world.client.get("/readyz")
+    assert r.status_code == 503 and r.json() == {"status": "unavailable"}
+
+
+def test_readyz_503_when_redis_too_old(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert world.redis is not None
+    monkeypatch.setattr(world.redis, "info", lambda *a, **k: {"redis_version": "6.2.14"})
+    r = world.client.get("/readyz")
+    assert r.status_code == 503 and r.json() == {"status": "unavailable"}
+
+
+def test_readyz_503_when_db_down(world: World, tmp_path: Path) -> None:
+    world.app.state.engine = create_engine(f"sqlite:///{tmp_path / 'missing-dir' / 'x.db'}")
+    r = world.client.get("/readyz")
+    assert r.status_code == 503 and r.json() == {"status": "unavailable"}
+
+
+def test_docs_only_in_dev(world: World) -> None:
+    assert world.client.get("/openapi.json").status_code == 200  # env defaults to dev
+    prod = create_app(world.settings.model_copy(update={"env": "prod"}), world.app.state.limiter)
+    c = TestClient(prod)
+    assert [c.get(p).status_code for p in ("/docs", "/redoc", "/openapi.json")] == [404] * 3
+    assert c.get("/healthz").status_code == 200
+    prod.state.engine.dispose()

@@ -1,9 +1,10 @@
+import json
 import uuid
 from datetime import datetime
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from gateway.auth import Principal, TenantScope, audit, get_scope, require_role
 from gateway.models import Asset
@@ -13,6 +14,15 @@ router = APIRouter(prefix="/assets", tags=["assets"])
 _writer = Depends(require_role("admin", "operator"))
 
 
+MAX_CONFIG_BYTES = 16384
+
+
+def _capped(v: dict[str, Any]) -> dict[str, Any]:
+    if len(json.dumps(v, separators=(",", ":"), allow_nan=False).encode()) > MAX_CONFIG_BYTES:
+        raise ValueError(f"config exceeds {MAX_CONFIG_BYTES} bytes")
+    return v
+
+
 class AssetIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: str = Field(min_length=1, max_length=255)
@@ -20,12 +30,26 @@ class AssetIn(BaseModel):
     hostname: str | None = Field(default=None, max_length=255)
     config: dict[str, Any] = Field(default_factory=dict)
 
+    @field_validator("config")
+    @classmethod
+    def _cap(cls, v: dict[str, Any]) -> dict[str, Any]:
+        return _capped(v)
+
 
 class AssetPatch(BaseModel):
     model_config = ConfigDict(extra="forbid")  # sensor_key_hash/org_id/etc. cannot be mass-assigned
-    name: str | None = Field(default=None, min_length=1, max_length=255)
-    config: dict[str, Any] | None = None
-    is_active: bool | None = None
+    # Only fields the client sent are applied (exclude_unset). name/config/is_active are
+    # NOT NULL, so they are non-Optional (explicit null -> 422; the defaults are never applied).
+    # hostname is nullable: send null to clear it.
+    name: str = Field(default="", min_length=1, max_length=255)
+    hostname: str | None = Field(default=None, max_length=255)
+    config: dict[str, Any] = Field(default_factory=dict)
+    is_active: bool = True
+
+    @field_validator("config")
+    @classmethod
+    def _cap(cls, v: dict[str, Any]) -> dict[str, Any]:
+        return _capped(v)
 
 
 class AssetOut(BaseModel):
@@ -46,7 +70,7 @@ class AssetCreated(AssetOut):
 
 def _get_or_404(scope: TenantScope, asset_id: uuid.UUID) -> Asset:
     # Scoped query: another tenant's id is indistinguishable from a missing one.
-    asset = scope.db.scalars(scope.select(Asset).where(Asset.id == asset_id)).first()
+    asset: Asset | None = scope.db.scalars(scope.select(Asset).where(Asset.id == asset_id)).first()
     if asset is None:
         raise HTTPException(404, "Asset not found")
     return asset
@@ -87,7 +111,7 @@ def patch_asset(
     scope: TenantScope = Depends(get_scope),
 ) -> Asset:
     asset = _get_or_404(scope, asset_id)
-    changes = {k: v for k, v in body.model_dump(exclude_unset=True).items() if v is not None}
+    changes = body.model_dump(exclude_unset=True)
     for field, value in changes.items():
         setattr(asset, field, value)
     # Field names only: config values are not copied into the audit log.

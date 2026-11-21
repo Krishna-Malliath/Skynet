@@ -2,7 +2,7 @@ import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, cast
 
 import jwt
 import pyotp
@@ -10,11 +10,12 @@ from cryptography.fernet import InvalidToken
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
-from sqlalchemy import Select, and_, case, delete, or_, select, update
+from sqlalchemy import CursorResult, Result, Select, and_, case, delete, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from gateway.models import AuditLog, MfaTokenUse, Organization, User
+from gateway.ratelimit import Decision, RateLimiter, client_ip
 from gateway.security import (
     DUMMY_HASH,
     create_mfa_token,
@@ -39,8 +40,63 @@ def get_db(request: Request) -> Iterator[Session]:
         yield db
 
 
+def _rowcount(res: Result[Any]) -> int:
+    return cast("CursorResult[Any]", res).rowcount
+
+
 def _unauthorized() -> HTTPException:
     return HTTPException(401, "Invalid credentials", headers={"WWW-Authenticate": "Bearer"})
+
+
+def _limiter(request: Request) -> RateLimiter:
+    limiter: RateLimiter = request.app.state.limiter
+    return limiter
+
+
+def _too_many(
+    db: Session,
+    request: Request,
+    actor: "User | Principal | None",
+    key: str,
+    d: Decision,
+    scope: str,
+    by: str,
+) -> HTTPException:
+    # One audit row per engagement: the dedupe key lives as long as the window has left.
+    if _limiter(request).first("rl:aud:" + key, d.retry_after):
+        audit(db, request, "auth.rate_limited", actor, meta={"scope": scope, "by": by})
+    return HTTPException(429, "Too many requests", headers={"Retry-After": str(d.retry_after)})
+
+
+def _gate_ip(db: Session, request: Request, scope: str) -> None:
+    """Per-IP: counts ALL attempts (success included), so one source cannot hammer argon2."""
+    s: Settings = request.app.state.settings
+    key = f"rl:ip:{scope}:{client_ip(request, s.trusted_proxy_hops, s.trusted_proxies)}"
+    d = _limiter(request).hit(key, s.rate_ip_per_minute, 60)
+    if not d.allowed:
+        raise _too_many(db, request, None, key, d, scope, "ip")
+
+
+def _fail_key(request: Request, scope: str, subject: str) -> str:
+    return f"rl:fail:{scope}:{_limiter(request).subject(subject)}"
+
+
+def _reserve_fail(
+    db: Session, request: Request, actor: "User | Principal | None", scope: str, subject: str
+) -> str:
+    """Per-account: atomically reserve one FAILED-attempt slot BEFORE any credential is evaluated.
+
+    Reserve-before-verify closes the race where parallel requests all pass a read-only check
+    while argon2 runs. Callers release the slot on success, so successes are never counted.
+    Tradeoff: once the cap is hit even the correct password is refused until the window ends
+    (otherwise the limiter would be a guessing oracle).
+    """
+    s: Settings = request.app.state.settings
+    key = _fail_key(request, scope, subject)
+    d = _limiter(request).hit(key, s.rate_fail_limit, s.rate_fail_window_seconds)
+    if not d.allowed:
+        raise _too_many(db, request, actor, key, d, scope, "account")
+    return key
 
 
 def audit(
@@ -54,6 +110,8 @@ def audit(
     meta: dict[str, Any] | None = None,
 ) -> None:
     # Never pass passwords/tokens/codes/secrets/request bodies here.
+    s: Settings = request.app.state.settings
+    ip = client_ip(request, s.trusted_proxy_hops, s.trusted_proxies)[:45]
     actor_id = actor.id if isinstance(actor, User) else actor.user_id if actor else None
     db.add(
         AuditLog(
@@ -62,7 +120,7 @@ def audit(
             action=action,
             resource_type=resource_type if actor else None,
             resource_id=resource_id or actor_id,
-            ip_address=request.client.host if request.client else None,
+            ip_address=ip or None,
             user_agent=(request.headers.get("user-agent") or "")[:255] or None,
             meta=meta,
         )
@@ -107,13 +165,17 @@ def login(
     body: LoginIn, request: Request, db: Session = Depends(get_db)
 ) -> TokenOut | MfaChallengeOut:
     settings: Settings = request.app.state.settings
-    user = db.scalar(select(User).where(User.email == body.email.strip().lower()))
+    _gate_ip(db, request, "login")
+    email = body.email.strip().lower()
+    fail_key = _reserve_fail(db, request, None, "login", email)  # None actor: unknown == known
+    user = db.scalar(select(User).where(User.email == email))
     # Always run one argon2 verify so unknown email and wrong password look the same.
     ok = verify_password(user.password_hash if user else DUMMY_HASH, body.password)
     org = db.get(Organization, user.org_id) if user else None
     if not (ok and user and user.is_active and org and org.is_active):
-        audit(db, request, "user.login_failed", user)
+        audit(db, request, "user.login_failed", user)  # the reserved slot stays counted
         raise _unauthorized()
+    _limiter(request).release(fail_key)
     if user.mfa_enabled:
         audit(db, request, "user.login_mfa_challenge", user)
         return MfaChallengeOut(mfa_token=create_mfa_token(settings, user.id, user.org_id))
@@ -129,8 +191,7 @@ def _mfa_reserve(db: Session, user: User) -> tuple[bool, bool]:
     a stale check; an expired lock decays (counter restarts at 1). The 5th reserved attempt
     locks in the same transaction. Success resets the counter, so a correct reservation is free.
     """
-    # shortcut: no per-IP rate limiting on /auth/login and /auth/login/mfa; Redis-backed
-    # limiting is the next unit. Until then this per-user lock is the only brute-force brake.
+    # The Redis limiter (gateway/ratelimit.py) fronts this per-user lock; it does not replace it.
     now = datetime.now(UTC)
     expired = and_(User.mfa_locked_until.is_not(None), User.mfa_locked_until <= now)
     unlocked = or_(User.mfa_locked_until.is_(None), User.mfa_locked_until <= now)
@@ -143,7 +204,7 @@ def _mfa_reserve(db: Session, user: User) -> tuple[bool, bool]:
         )
         .execution_options(synchronize_session=False)
     )
-    if res.rowcount != 1:
+    if _rowcount(res) != 1:
         db.rollback()
         return False, False
     lock = db.execute(
@@ -157,7 +218,7 @@ def _mfa_reserve(db: Session, user: User) -> tuple[bool, bool]:
         .execution_options(synchronize_session=False)
     )
     db.commit()
-    return True, lock.rowcount == 1
+    return True, _rowcount(lock) == 1
 
 
 def _mfa_reset(db: Session, user: User) -> None:
@@ -187,7 +248,7 @@ def _consume_totp(db: Session, settings: Settings, user: User, code: str) -> boo
         .where(User.id == user.id, or_(User.mfa_last_step.is_(None), User.mfa_last_step < step))
         .values(mfa_last_step=step)
     )
-    return bool(res.rowcount == 1)
+    return _rowcount(res) == 1
 
 
 def _mfa_user(db: Session, settings: Settings, token: str) -> tuple[User, str, datetime] | None:
@@ -207,8 +268,10 @@ def _mfa_user(db: Session, settings: Settings, token: str) -> tuple[User, str, d
 @router.post("/login/mfa", response_model=TokenOut)
 def login_mfa(body: MfaLoginIn, request: Request, db: Session = Depends(get_db)) -> TokenOut:
     settings: Settings = request.app.state.settings
+    _gate_ip(db, request, "mfa")
     found = _mfa_user(db, settings, body.mfa_token)
     user = found[0] if found else None
+    fail_key = _reserve_fail(db, request, user, "mfa", str(user.id)) if user else None
     ok = engaged = False
     if found and user and user.mfa_enabled:
         reserved, engaged = _mfa_reserve(db, user)
@@ -230,6 +293,8 @@ def login_mfa(body: MfaLoginIn, request: Request, db: Session = Depends(get_db))
             audit(db, request, "user.mfa_locked", user, meta={"stage": "mfa"})
         audit(db, request, "user.login_failed", user, meta={"stage": "mfa"})
         raise _unauthorized()
+    if fail_key:
+        _limiter(request).release(fail_key)
     _mfa_reset(db, user)
     user.last_login_at = datetime.now(UTC)
     audit(db, request, "user.login", user, meta={"mfa": True})
@@ -311,12 +376,14 @@ def mfa_setup(
     p: Principal = Depends(get_principal),
     db: Session = Depends(get_db),
 ) -> MfaSetupOut:
-    user = _current_user(db, p)
+    _gate_ip(db, request, "setup")
+    user = _current_user(db, p)  # 401 before reserving, so no slot can leak
+    fail_key = _reserve_fail(db, request, p, "setup", str(p.user_id))
     # Re-auth: a stolen bearer token alone must not be able to enrol an attacker's authenticator.
-    # shortcut: no attempt limiting on this password check; covered by the Redis rate-limit unit.
     if not verify_password(user.password_hash, body.password):
         audit(db, request, "user.mfa_setup_failed", user, meta={"reason": "bad_password"})
         raise HTTPException(403, "Invalid credentials")
+    _limiter(request).release(fail_key)  # password was correct: not a failure
     if user.mfa_enabled:
         # No disable/reset yet; refusing stops a stolen access token from swapping the secret.
         audit(db, request, "user.mfa_setup_failed", user, meta={"reason": "already_enabled"})
@@ -338,9 +405,11 @@ def mfa_verify(
     p: Principal = Depends(get_principal),
     db: Session = Depends(get_db),
 ) -> dict[str, bool]:
+    _gate_ip(db, request, "mfa")
     user = _current_user(db, p)
-    if user.mfa_enabled or not user.mfa_secret:
+    if user.mfa_enabled or not user.mfa_secret:  # before reserve: key shared with login/mfa
         raise HTTPException(409, "MFA setup not pending")
+    fail_key = _reserve_fail(db, request, p, "mfa", str(p.user_id))
     reserved, engaged = _mfa_reserve(db, user)
     if not reserved:
         audit(db, request, "user.mfa_attempt_while_locked", user, meta={"stage": "verify"})
@@ -350,6 +419,7 @@ def mfa_verify(
             audit(db, request, "user.mfa_locked", user, meta={"stage": "verify"})
         audit(db, request, "user.mfa_verify_failed", user)
         raise HTTPException(400, "Invalid code")
+    _limiter(request).release(fail_key)
     # Step burn + enable + counter reset commit together (audit() commits once).
     user.mfa_enabled = True
     _mfa_reset(db, user)

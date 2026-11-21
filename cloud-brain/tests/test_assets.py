@@ -121,3 +121,46 @@ def test_invalid_asset_type_rejected_and_no_delete(world: World) -> None:
     assert bad.status_code == 422
     a = _create(world)
     assert world.client.delete(f"/assets/{a['id']}", headers=h).status_code == 405
+
+
+def test_config_size_cap_on_create_and_patch(world: World) -> None:
+    h = bearer(login(world, "admin@a.test"))
+    big = {"blob": "x" * 16384}
+    assert world.client.post("/assets", json={**NEW, "config": big}, headers=h).status_code == 422
+    a = _create(world, config={"blob": "x" * 16000})  # under the cap is fine
+    r = world.client.patch(f"/assets/{a['id']}", json={"config": big}, headers=h)
+    assert r.status_code == 422
+
+
+def test_config_nan_and_infinity_rejected(world: World) -> None:
+    h = {**bearer(login(world, "admin@a.test")), "Content-Type": "application/json"}
+    for bad in ("NaN", "Infinity", "-Infinity"):
+        body = '{"name": "Shop", "asset_type": "website", "config": {"x": %s}}' % bad
+        assert world.client.post("/assets", content=body, headers=h).status_code == 422
+
+
+def test_validation_error_does_not_echo_submitted_password(world: World) -> None:
+    secret = "S3cret-" + "x" * 300  # over the 256 cap
+    for pw in (secret, 123456789012):  # too long; wrong type
+        r = world.client.post("/auth/login", json={"email": "admin@a.test", "password": pw})
+        assert r.status_code == 422
+        assert str(pw) not in r.text and "input" not in r.text
+
+
+def test_patch_hostname_and_clear_it(world: World) -> None:
+    a = _create(world)
+    h = bearer(login(world, "admin@a.test"))
+    r = world.client.patch(f"/assets/{a['id']}", json={"hostname": "new.synthetic.test"}, headers=h)
+    assert r.status_code == 200 and r.json()["hostname"] == "new.synthetic.test"
+    r = world.client.patch(f"/assets/{a['id']}", json={"hostname": None}, headers=h)
+    assert r.status_code == 200 and r.json()["hostname"] is None
+    r = world.client.patch(f"/assets/{a['id']}", json={"name": "Only name"}, headers=h)
+    assert r.json()["name"] == "Only name" and r.json()["is_active"] is True  # unsent untouched
+
+
+def test_patch_rejects_null_for_non_nullable_fields(world: World) -> None:
+    a = _create(world)
+    h = bearer(login(world, "admin@a.test"))
+    for body in ({"name": None}, {"is_active": None}, {"config": None}):
+        assert world.client.patch(f"/assets/{a['id']}", json=body, headers=h).status_code == 422
+    assert world.client.get(f"/assets/{a['id']}", headers=h).json()["name"] == "Shop"
