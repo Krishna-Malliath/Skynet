@@ -39,3 +39,11 @@ Redis fixed-window limiter (`gateway/ratelimit.py`, Redis >= 7) on `/auth/login`
 - Fail closed: if Redis is unreachable these endpoints return a generic `503` (no audit row). OPEN decision: availability vs. brute-force safety.
 - Client IP is the direct peer. `X-Forwarded-For` is honored only when the peer is inside `SKYNET_TRUSTED_PROXIES` (comma-separated CIDRs, default empty = never) and `SKYNET_TRUSTED_PROXY_HOPS=N` > 0 (N > 0 with no proxies fails startup): the Nth entry from the right is used, never the leftmost. IPv6 zone ids are stripped, `::ffff:a.b.c.d` is treated as IPv4, and IPv6 is keyed on its /64. Audit rows store the same resolved address (truncated to 45 chars). Proxy trust is OPEN in the docs.
 - Tests use `fakeredis` (dev dependency); `create_app(settings, limiter)` accepts an injected limiter.
+
+## Postgres tests
+
+By default tests use a per-test SQLite file. To run the whole suite (incl. `tests/test_migrations.py`) on Postgres, start it with `docker compose up -d postgres` from the repo root, then from this directory:
+
+`SKYNET_TEST_DATABASE_URL=postgresql+psycopg://<POSTGRES_USER>:<POSTGRES_PASSWORD>@localhost:5432/<POSTGRES_DB> pytest`
+
+Each test gets its own throwaway schema (via `search_path`), dropped afterwards; the database itself is not touched. CI runs this in the `postgres` job.

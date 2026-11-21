@@ -1,4 +1,5 @@
 import os
+import uuid
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -8,6 +9,8 @@ import pytest
 from cryptography.fernet import Fernet
 from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, text
+from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session
 
 from gateway.app import create_app
@@ -29,6 +32,30 @@ os.environ.setdefault("SKYNET_REDIS_URL", TEST_REDIS_URL)
 os.environ.setdefault("SKYNET_DATABASE_URL", "sqlite:///./unused-test.db")  # lazy, never opened
 
 
+# Test DB: per-test SQLite file by default. If SKYNET_TEST_DATABASE_URL is a Postgres URL, each
+# test gets its own throwaway schema (selected via search_path) that is dropped afterwards, so
+# tests stay independent without needing a database per test.
+TEST_DB_URL = os.environ.get("SKYNET_TEST_DATABASE_URL", "")
+
+
+@pytest.fixture
+def db_url(tmp_path: Path) -> Iterator[str]:
+    if not TEST_DB_URL.startswith("postgresql"):
+        yield f"sqlite:///{tmp_path / 't.db'}"
+        return
+    schema = f"t_{uuid.uuid4().hex}"  # hex only, safe to inline in DDL
+    admin = create_engine(TEST_DB_URL, isolation_level="AUTOCOMMIT")
+    with admin.connect() as c:
+        c.execute(text(f'CREATE SCHEMA "{schema}"'))
+    url = make_url(TEST_DB_URL).update_query_dict({"options": f"-csearch_path={schema}"})
+    try:
+        yield url.render_as_string(hide_password=False)
+    finally:
+        with admin.connect() as c:
+            c.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
+        admin.dispose()
+
+
 class World:
     def __init__(
         self,
@@ -46,12 +73,12 @@ class World:
         return session
 
 
-def _build(tmp_path: Path, **limits: Any) -> Iterator[World]:
+def _build(db_url: str, **limits: Any) -> Iterator[World]:
     settings = Settings.model_validate(
         {
             "jwt_secret": TEST_SECRET,
             "mfa_encryption_key": TEST_MFA_KEY,
-            "database_url": f"sqlite:///{tmp_path / 't.db'}",
+            "database_url": db_url,
             "redis_url": TEST_REDIS_URL,
             **limits,
         }
@@ -95,15 +122,15 @@ def _build(tmp_path: Path, **limits: Any) -> Iterator[World]:
 
 
 @pytest.fixture
-def world(tmp_path: Path) -> Iterator[World]:
+def world(db_url: str) -> Iterator[World]:
     """Permissive limits (fake Redis) so unrelated tests never trip the limiter."""
-    yield from _build(tmp_path, rate_ip_per_minute=1000, rate_fail_limit=1000)
+    yield from _build(db_url, rate_ip_per_minute=1000, rate_fail_limit=1000)
 
 
 @pytest.fixture
-def rl_world(tmp_path: Path) -> Iterator[World]:
+def rl_world(db_url: str) -> Iterator[World]:
     """Default (production) limits: 10/min/IP, 5 failed/15 min/account."""
-    yield from _build(tmp_path)
+    yield from _build(db_url)
 
 
 def login(w: World, email: str, password: str = TEST_PASSWORD) -> str:
