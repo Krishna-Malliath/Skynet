@@ -1,6 +1,7 @@
 """Redis fixed-window limiter for auth endpoints.
 
-Per-account failures use reserve-before-verify (hit, then release on success).
+Per-account failures use reserve-before-verify (hit, then release on success), in two tiers:
+per (account, source bucket) and per account globally (see gateway/auth.py).
 Atomicity: INCR + EXPIRE NX + TTL run in one MULTI/EXEC, so a key never exists without a TTL
 and the window is anchored at the first hit (not extended by later ones). Needs Redis >= 7.
 Keys hold only a keyed hash (HMAC-SHA256) of the subject (email / user id) or the client IP;
@@ -138,6 +139,17 @@ def _ip_key(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> str:
     if isinstance(addr, ipaddress.IPv6Address):
         return str(ipaddress.ip_network((addr, 64), strict=False))
     return str(addr)
+
+
+def source_bucket(ip: str) -> str:
+    """client_ip() output reduced to its source bucket: IPv4 /24 (IPv6 is already a /64)."""
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:  # an IPv6 "/64" string or the "unknown" peer: already a bucket
+        return ip
+    if isinstance(addr, ipaddress.IPv4Address):
+        return str(ipaddress.ip_network((addr, 24), strict=False))
+    return ip
 
 
 def client_ip(request: Request, trusted_hops: int, trusted_proxies: Sequence[str] = ()) -> str:

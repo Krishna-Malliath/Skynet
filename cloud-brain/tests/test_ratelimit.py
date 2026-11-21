@@ -10,7 +10,7 @@ from sqlalchemy import select
 from starlette.requests import Request
 
 from gateway.models import AuditLog
-from gateway.ratelimit import client_ip
+from gateway.ratelimit import client_ip, source_bucket
 from gateway.settings import Settings
 
 from conftest import PEER, TEST_MFA_KEY, TEST_PASSWORD, TEST_SECRET, World, bearer, login
@@ -31,11 +31,18 @@ def _login(w: World, email: str, pw: str = TEST_PASSWORD, xff: str | None = None
     return w.client.post("/auth/login", json={"email": email, "password": pw}, headers=headers)
 
 
-def _fail_from_ips(w: World, email: str, n: int) -> None:
-    """n wrong-password attempts, each from a distinct client IP (hops=1), staying under IP cap."""
+def _fail_in_bucket(w: World, email: str, n: int, net: str = "203.0.113") -> None:
+    """n wrong passwords from distinct IPs inside one /24 (hops=1): one bucket, under the IP cap."""
     _hops(w, 1)
     for i in range(n):
-        assert _login(w, email, "wrong", xff=f"203.0.113.{i + 1}").status_code == 401
+        assert _login(w, email, "wrong", xff=f"{net}.{i + 1}").status_code == 401
+
+
+def _fail_in_buckets(w: World, email: str, n: int, first: int = 10) -> None:
+    """n wrong passwords, each from its own /24 (10.<first>.<i>.1): spread guessing."""
+    _hops(w, 1)
+    for i in range(n):
+        assert _login(w, email, "wrong", xff=f"{first}.0.{i}.1").status_code == 401
 
 
 def _keys(w: World, pattern: str = "*") -> list[str]:
@@ -73,34 +80,116 @@ def test_per_ip_limit_counts_successes_too(rl_world: World) -> None:
     assert _login(rl_world, EMAIL).status_code == 429
 
 
-def test_per_account_failed_cap_is_independent_of_ip(rl_world: World) -> None:
+def test_bucket_cap_blocks_own_bucket_but_not_another(rl_world: World) -> None:
     w = rl_world
-    _fail_from_ips(w, EMAIL, 5)  # 5 different IPs, each far below the per-IP limit
-    r = _login(w, EMAIL, "wrong", xff="198.51.100.77")  # a sixth, never-seen IP
+    _fail_in_bucket(w, EMAIL, 5)  # bucket 203.0.113.0/24, distinct IPs below the per-IP limit
+    r = _login(w, EMAIL, "wrong", xff="203.0.113.99")  # sixth failure, same /24
     assert r.status_code == 429 and r.json() == GENERIC_429
     assert 1 <= int(r.headers["Retry-After"]) <= 900
+    # even the correct password is refused inside the blocked bucket (documented tradeoff)
+    assert _login(w, EMAIL, xff="203.0.113.100").status_code == 429
+    # a legitimate user in a different /24 is unaffected (global cap not reached)
+    assert _login(w, EMAIL, xff="198.51.100.7").status_code == 200
 
 
-def test_limited_response_identical_for_known_and_unknown_email(rl_world: World) -> None:
+def test_ipv6_bucket_is_slash_64(rl_world: World) -> None:
     w = rl_world
-    _fail_from_ips(w, EMAIL, 5)
-    _fail_from_ips(w, "ghost@a.test", 5)
-    known = _login(w, EMAIL, "wrong", xff="198.51.100.1")
-    unknown = _login(w, "ghost@a.test", "wrong", xff="198.51.100.2")
-    assert known.status_code == unknown.status_code == 429
-    assert known.json() == unknown.json() == GENERIC_429
-    assert abs(int(known.headers["Retry-After"]) - int(unknown.headers["Retry-After"])) <= 2
-    assert set(known.headers) == set(unknown.headers)
+    _hops(w, 1)
+    for i in range(5):
+        assert _login(w, EMAIL, "wrong", xff=f"2001:db8:0:1::{i + 1}").status_code == 401
+    assert _login(w, EMAIL, xff="2001:db8:0:1:ffff::9").status_code == 429  # same /64
+    assert _login(w, EMAIL, xff="2001:db8:0:2::1").status_code == 200  # other /64
+
+
+def test_source_bucket_ipv4_slash_24_and_ipv6_passthrough() -> None:
+    assert source_bucket("203.0.113.5") == source_bucket("203.0.113.250") == "203.0.113.0/24"
+    assert source_bucket("203.0.114.5") != source_bucket("203.0.113.5")
+    assert source_bucket(_ip(PEER, "::ffff:203.0.113.5")) == "203.0.113.0/24"  # unmapped first
+    assert source_bucket(_ip(PEER, "2001:db8:0:1::5")) == "2001:db8:0:1::/64"
+    assert source_bucket("unknown") == "unknown"
+
+
+def test_global_cap_blocks_every_bucket(rl_world: World) -> None:
+    w = rl_world
+    _fail_in_buckets(w, EMAIL, 50)  # 50 failures over 50 /24s: no bucket is near its cap
+    for xff in ("198.51.100.1", "10.0.0.9", "172.16.5.5"):  # fresh and previously used buckets
+        r = _login(w, EMAIL, xff=xff)  # even with the correct password
+        assert r.status_code == 429 and r.json() == GENERIC_429
+        assert 1 <= int(r.headers["Retry-After"]) <= 900
+
+
+def test_limited_response_identical_for_known_and_unknown_email_both_tiers(
+    rl_world: World,
+) -> None:
+    w = rl_world
+    _fail_in_bucket(w, EMAIL, 5, "203.0.113")
+    _fail_in_bucket(w, "ghost@a.test", 5, "198.51.100")
+    known = _login(w, EMAIL, "wrong", xff="203.0.113.200")
+    unknown = _login(w, "ghost@a.test", "wrong", xff="198.51.100.200")
+    _fail_in_buckets(w, EMAIL, 45, first=11)  # 5 + 45 = 50 failures per account
+    _fail_in_buckets(w, "ghost@a.test", 45, first=12)
+    known_g = _login(w, EMAIL, "wrong", xff="192.0.2.77")
+    unknown_g = _login(w, "ghost@a.test", "wrong", xff="192.0.2.78")
+    for a, b in ((known, unknown), (known_g, unknown_g)):
+        assert a.status_code == b.status_code == 429
+        assert a.json() == b.json() == GENERIC_429
+        assert abs(int(a.headers["Retry-After"]) - int(b.headers["Retry-After"])) <= 2
+        assert set(a.headers) == set(b.headers)
+
+
+def test_success_releases_both_tiers(rl_world: World) -> None:
+    w = rl_world
+    assert _login(w, EMAIL).status_code == 200
+    assert _keys(w, "rl:fail:*") == []  # reserved in both tiers, then given back and deleted
+    _fail_in_bucket(w, EMAIL, 1)
+    assert _login(w, EMAIL, xff="203.0.113.50").status_code == 200
+    assert w.redis is not None
+    counts = [w.redis.get(k) for k in _keys(w, "rl:fail:login:*")]
+    assert sorted(str(c) for c in counts) == ["1", "1"]  # one real failure remains, per tier
 
 
 def test_success_not_counted_and_not_blocked_below_cap(rl_world: World) -> None:
     w = rl_world
-    _fail_from_ips(w, EMAIL, 4)
-    ok = _login(w, EMAIL, xff="198.51.100.5")  # correct password, 4 failures on record
+    _fail_in_bucket(w, EMAIL, 4)
+    ok = _login(w, EMAIL, xff="203.0.113.5")  # correct password, 4 failures on record
     assert ok.status_code == 200
-    assert _login(w, EMAIL, "wrong", xff="198.51.100.6").status_code == 401  # 5th failure
-    # cap reached: now even the correct password is refused (documented tradeoff)
-    assert _login(w, EMAIL, xff="198.51.100.7").status_code == 429
+    assert _login(w, EMAIL, "wrong", xff="203.0.113.6").status_code == 401  # 5th failure
+    assert _login(w, EMAIL, xff="203.0.113.7").status_code == 429  # bucket cap reached
+
+
+def test_global_rejection_does_not_leak_bucket_slot(rl_world: World) -> None:
+    w = rl_world
+    _fail_in_buckets(w, EMAIL, 50)
+    before = sorted(_keys(w, "rl:fail:login:b:*"))
+    assert len(before) == 50
+    assert _login(w, EMAIL, "wrong", xff="198.51.100.1").status_code == 429
+    assert sorted(_keys(w, "rl:fail:login:b:*")) == before  # fresh bucket left no slot behind
+    assert w.redis is not None
+    (gkey,) = _keys(w, "rl:fail:login:g:*")
+    assert w.redis.get(gkey) == "50"  # rejected hits are given back too
+    assert all(w.redis.get(k) == "1" for k in before)
+
+
+def test_account_under_attack_audited_once_per_window(rl_world: World) -> None:
+    w = rl_world
+    _fail_in_buckets(w, EMAIL, 50)
+    for i in range(3):
+        assert _login(w, EMAIL, "wrong", xff=f"198.51.100.{i + 1}").status_code == 429
+    assert _actions(w).count("auth.account_under_attack") == 1
+    with w.db() as db:
+        row = db.scalars(
+            select(AuditLog).where(AuditLog.action == "auth.account_under_attack")
+        ).one()
+    assert row.user_id is None and row.org_id is None and row.meta == {"scope": "login"}
+    # an unknown email produces the identical row shape
+    _fail_in_buckets(w, "ghost@a.test", 50, first=11)
+    assert _login(w, "ghost@a.test", "wrong", xff="198.51.100.9").status_code == 429
+    with w.db() as db:
+        rows = db.scalars(
+            select(AuditLog).where(AuditLog.action == "auth.account_under_attack")
+        ).all()
+    assert len(rows) == 2
+    assert all(r.user_id is None and r.meta == {"scope": "login"} for r in rows)
 
 
 def test_many_successes_never_trip_account_cap(rl_world: World) -> None:
@@ -111,10 +200,11 @@ def test_many_successes_never_trip_account_cap(rl_world: World) -> None:
 
 def test_account_limit_audited_once_per_engagement(rl_world: World) -> None:
     w = rl_world
-    _fail_from_ips(w, EMAIL, 5)
+    _fail_in_bucket(w, EMAIL, 5)
     for i in range(4):
-        assert _login(w, EMAIL, "wrong", xff=f"198.51.100.{i + 1}").status_code == 429
+        assert _login(w, EMAIL, "wrong", xff=f"203.0.113.{i + 100}").status_code == 429
     assert _actions(w).count("auth.rate_limited") == 1
+    assert "auth.account_under_attack" not in _actions(w)
 
 
 def test_ip_limit_audited_once_per_engagement(rl_world: World) -> None:
@@ -182,6 +272,41 @@ def test_setup_password_guessing_limited_per_user(rl_world: World) -> None:
     assert _actions(rl_world).count("auth.rate_limited") == 1
 
 
+def _setup(w: World, h: dict[str, str], pw: str, xff: str) -> Any:
+    return w.client.post(
+        "/auth/mfa/setup", json={"password": pw}, headers={**h, "X-Forwarded-For": xff}
+    )
+
+
+def test_setup_bucket_cap_does_not_block_other_bucket(rl_world: World) -> None:
+    w = rl_world
+    h = bearer(login(w, EMAIL))
+    _hops(w, 1)
+    for i in range(5):
+        assert _setup(w, h, "wrong", f"203.0.113.{i + 1}").status_code == 403
+    blocked = _setup(w, h, TEST_PASSWORD, "203.0.113.99")  # same /24: correct password refused
+    assert blocked.status_code == 429 and blocked.json() == GENERIC_429
+    assert _setup(w, h, TEST_PASSWORD, "198.51.100.7").status_code == 200  # other /24 unaffected
+    assert "auth.account_under_attack" not in _actions(w)
+
+
+def test_setup_global_cap_blocks_all_buckets_and_audits_once(rl_world: World) -> None:
+    w = rl_world
+    h = bearer(login(w, EMAIL))
+    _hops(w, 1)
+    for i in range(50):
+        assert _setup(w, h, "wrong", f"10.0.{i}.1").status_code == 403
+    for xff in ("198.51.100.1", "198.51.101.1"):
+        r = _setup(w, h, TEST_PASSWORD, xff)
+        assert r.status_code == 429 and r.json() == GENERIC_429
+    assert len(_keys(w, "rl:fail:setup:b:*")) == 50  # the rejected fresh buckets left no slot
+    with w.db() as db:
+        row = db.scalars(
+            select(AuditLog).where(AuditLog.action == "auth.account_under_attack")
+        ).one()
+    assert row.user_id is None and row.meta == {"scope": "setup"}
+
+
 def test_setup_limited_per_ip(rl_world: World) -> None:
     w = rl_world
     h = bearer(login(w, EMAIL))
@@ -233,7 +358,8 @@ def test_no_raw_email_password_or_code_in_redis(rl_world: World) -> None:
         _login(w, f"x{i}@a.test", "wrong")
     assert w.redis is not None
     keys = _keys(w)
-    assert any(k.startswith("rl:fail:login:") for k in keys)
+    assert any(k.startswith("rl:fail:login:b:") for k in keys)
+    assert any(k.startswith("rl:fail:login:g:") for k in keys)
     dump = " ".join(keys + [str(w.redis.get(k)) for k in keys]).lower()
     for needle in ("victim", "secret-corp", "a.test", "hunter2", "wrong", TEST_PASSWORD.lower()):
         assert needle not in dump
@@ -243,13 +369,13 @@ def test_no_raw_email_password_or_code_in_redis(rl_world: World) -> None:
 
 def test_window_reset_allows_retry(rl_world: World) -> None:
     w = rl_world
-    _fail_from_ips(w, EMAIL, 5)
-    assert _login(w, EMAIL, xff="198.51.100.9").status_code == 429
+    _fail_in_bucket(w, EMAIL, 5)
+    assert _login(w, EMAIL, xff="203.0.113.9").status_code == 429
     assert w.redis is not None
     for k in _keys(w, "rl:*"):
         w.redis.pexpire(k, 1)  # simulate the window elapsing
     time.sleep(0.05)
-    assert _login(w, EMAIL, xff="198.51.100.9").status_code == 200
+    assert _login(w, EMAIL, xff="203.0.113.9").status_code == 200
 
 
 def test_redis_url_required_and_validated(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -432,3 +558,17 @@ def test_trusted_proxies_reject_prefix_zero() -> None:
     for bad in ("0.0.0.0/0", "::/0", "10.0.0.0/8, 0.0.0.0/0"):
         with pytest.raises(ValidationError, match="every address"):
             Settings.model_validate({**base, "trusted_proxies": bad})
+
+
+def test_global_fail_limit_bounds() -> None:
+    base = {
+        "jwt_secret": TEST_SECRET,
+        "mfa_encryption_key": TEST_MFA_KEY,
+        "database_url": "sqlite://",
+        "redis_url": "redis://:pw@localhost:6379/0",
+    }
+    assert Settings.model_validate(base).rate_fail_global_limit == 50
+    with pytest.raises(ValidationError, match="rate_fail_global_limit"):
+        Settings.model_validate({**base, "rate_fail_limit": 60})  # default global 50 < 60
+    with pytest.raises(ValidationError):
+        Settings.model_validate({**base, "rate_fail_global_limit": 10_001})

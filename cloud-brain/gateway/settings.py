@@ -28,6 +28,8 @@ class Settings(BaseSettings):
     rate_ip_per_minute: int = Field(default=10, ge=1, le=1000)  # all attempts, per IP/endpoint
     rate_fail_limit: int = Field(default=5, ge=1, le=1000)  # FAILED attempts per account
     rate_fail_window_seconds: int = Field(default=900, ge=60, le=86_400)
+    # FAILED attempts per account from ALL sources; tripping it blocks the account for everyone.
+    rate_fail_global_limit: int = Field(default=50, ge=1, le=10_000)
     # Sensor API (per IP: failed key attempts; per sensor: successful requests).
     rate_sensor_fail_per_minute: int = Field(default=20, ge=1, le=1000)
     rate_sensor_heartbeat_per_minute: int = Field(default=6, ge=1, le=600)
@@ -55,6 +57,12 @@ class Settings(BaseSettings):
                 raise ValueError(f"trusted_proxies entry trusts every address: {cidr!r}")
         if self.trusted_proxy_hops > 0 and not self.trusted_proxies:
             raise ValueError("trusted_proxy_hops > 0 requires trusted_proxies")
+        return self
+
+    @model_validator(mode="after")
+    def _global_cap_covers_bucket_cap(self) -> Self:
+        if self.rate_fail_global_limit < self.rate_fail_limit:
+            raise ValueError("rate_fail_global_limit must be >= rate_fail_limit")
         return self
 
     @model_validator(mode="after")

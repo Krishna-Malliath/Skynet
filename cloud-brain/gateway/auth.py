@@ -15,7 +15,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from gateway.models import AuditLog, MfaTokenUse, Organization, User
-from gateway.ratelimit import Decision, RateLimiter, client_ip
+from gateway.ratelimit import Decision, RateLimiter, client_ip, source_bucket
 from gateway.security import (
     DUMMY_HASH,
     create_mfa_token,
@@ -99,6 +99,36 @@ def _reserve_fail(
     return key
 
 
+def _reserve_account_fail(
+    db: Session, request: Request, actor: "User | Principal | None", scope: str, subject: str
+) -> tuple[str, str]:
+    """Two-tier reserve for login/setup: per (account, source bucket), then per account globally.
+
+    The bucket tier means 5 wrong passwords lock the account only for that source /24 (/64); the
+    global tier bounds guessing spread over many buckets. Residual DoS: once the global cap trips,
+    the account is blocked for everyone until the window ends (it needs that many failures from
+    many buckets). A rejection releases whatever this call counted, so no tier leaks a slot.
+    """
+    s: Settings = request.app.state.settings
+    lim = _limiter(request)
+    bucket = source_bucket(client_ip(request, s.trusted_proxy_hops, s.trusted_proxies))
+    key_b = f"rl:fail:{scope}:b:{lim.subject(f'{subject}|{bucket}')}"
+    key_g = f"rl:fail:{scope}:g:{lim.subject(subject)}"
+    d = lim.hit(key_b, s.rate_fail_limit, s.rate_fail_window_seconds)
+    if not d.allowed:
+        lim.release(key_b)
+        raise _too_many(db, request, actor, key_b, d, scope, "account")
+    d = lim.hit(key_g, s.rate_fail_global_limit, s.rate_fail_window_seconds)
+    if not d.allowed:
+        lim.release(key_b)
+        lim.release(key_g)
+        # actor None: the row (scope only, no PII) is identical for unknown and known accounts
+        if lim.first("rl:aud:atk:" + key_g, d.retry_after):
+            audit(db, request, "auth.account_under_attack", None, meta={"scope": scope})
+        raise _too_many(db, request, actor, key_g, d, scope, "account")
+    return key_b, key_g
+
+
 def audit(
     db: Session,
     request: Request,
@@ -167,7 +197,7 @@ def login(
     settings: Settings = request.app.state.settings
     _gate_ip(db, request, "login")
     email = body.email.strip().lower()
-    fail_key = _reserve_fail(db, request, None, "login", email)  # None actor: unknown == known
+    fail_keys = _reserve_account_fail(db, request, None, "login", email)  # None: unknown == known
     user = db.scalar(select(User).where(User.email == email))
     # Always run one argon2 verify so unknown email and wrong password look the same.
     ok = verify_password(user.password_hash if user else DUMMY_HASH, body.password)
@@ -175,7 +205,8 @@ def login(
     if not (ok and user and user.is_active and org and org.is_active):
         audit(db, request, "user.login_failed", user)  # the reserved slot stays counted
         raise _unauthorized()
-    _limiter(request).release(fail_key)
+    for k in fail_keys:
+        _limiter(request).release(k)
     if user.mfa_enabled:
         audit(db, request, "user.login_mfa_challenge", user)
         return MfaChallengeOut(mfa_token=create_mfa_token(settings, user.id, user.org_id))
@@ -378,12 +409,13 @@ def mfa_setup(
 ) -> MfaSetupOut:
     _gate_ip(db, request, "setup")
     user = _current_user(db, p)  # 401 before reserving, so no slot can leak
-    fail_key = _reserve_fail(db, request, p, "setup", str(p.user_id))
+    fail_keys = _reserve_account_fail(db, request, p, "setup", str(p.user_id))
     # Re-auth: a stolen bearer token alone must not be able to enrol an attacker's authenticator.
     if not verify_password(user.password_hash, body.password):
         audit(db, request, "user.mfa_setup_failed", user, meta={"reason": "bad_password"})
         raise HTTPException(403, "Invalid credentials")
-    _limiter(request).release(fail_key)  # password was correct: not a failure
+    for k in fail_keys:  # password was correct: not a failure
+        _limiter(request).release(k)
     if user.mfa_enabled:
         # No disable/reset yet; refusing stops a stolen access token from swapping the secret.
         audit(db, request, "user.mfa_setup_failed", user, meta={"reason": "already_enabled"})

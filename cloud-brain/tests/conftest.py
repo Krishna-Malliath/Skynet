@@ -124,7 +124,9 @@ def _build(db_url: str, **limits: Any) -> Iterator[World]:
 @pytest.fixture
 def world(db_url: str) -> Iterator[World]:
     """Permissive limits (fake Redis) so unrelated tests never trip the limiter."""
-    yield from _build(db_url, rate_ip_per_minute=1000, rate_fail_limit=1000)
+    yield from _build(
+        db_url, rate_ip_per_minute=1000, rate_fail_limit=1000, rate_fail_global_limit=10_000
+    )
 
 
 @pytest.fixture
