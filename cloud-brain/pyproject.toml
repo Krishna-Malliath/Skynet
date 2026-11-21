@@ -2,7 +2,10 @@
 name = "skynet-cloud-brain"
 version = "0.0.1"
 requires-python = ">=3.11"
-dependencies = ["fastapi", "uvicorn", "pydantic-settings"]
+dependencies = [
+    "fastapi", "uvicorn", "pydantic-settings",
+    "sqlalchemy>=2.0", "alembic", "argon2-cffi", "pyjwt",
+]
 
 [project.optional-dependencies]
 dev = ["pytest", "httpx", "ruff", "mypy"]
@@ -21,12 +24,24 @@ target-version = "py311"
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "S"]
 
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = ["fastapi.Depends", "fastapi.Security"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["gateway"]
+known-third-party = ["alembic"]  # dir alembic/ would otherwise be seen as first-party
+known-local-folder = ["conftest"]
+
 [tool.ruff.lint.per-file-ignores]
-"tests/*" = ["S101"]
+"tests/*" = ["S101", "S105", "S106"]
 
 [tool.mypy]
 strict = true
+plugins = ["pydantic.mypy"]
 files = ["gateway", "tests"]
+
+[tool.pydantic-mypy]
+init_forbid_extra = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
