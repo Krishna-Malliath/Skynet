@@ -9,7 +9,7 @@ import pytest
 from cryptography.fernet import Fernet
 from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session
 
@@ -86,6 +86,10 @@ def _build(db_url: str, **limits: Any) -> Iterator[World]:
     server = fakeredis.FakeServer()
     redis = fakeredis.FakeRedis(server=server, decode_responses=True)
     app = create_app(settings, RateLimiter(redis, TEST_SECRET.encode()))
+    if app.state.engine.dialect.name == "sqlite":  # enforce FKs like Postgres does
+        event.listen(
+            app.state.engine, "connect", lambda c, _r: c.execute("PRAGMA foreign_keys=ON")
+        )
     app.state.ready_ttl = 0  # no readiness caching unless a test opts in
     Base.metadata.create_all(app.state.engine)
 

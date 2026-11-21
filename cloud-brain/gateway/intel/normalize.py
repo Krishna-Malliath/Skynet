@@ -125,7 +125,8 @@ _NORM = {"ip": norm_ip, "domain": norm_domain, "url": norm_url, "hash": norm_has
 
 
 def norm_indicator(kind: str, value: str) -> str:
-    return _NORM[kind](value)
+    """The ONE canonical form (ingest, /check): sanitize (NFKC, invisibles), then normalize."""
+    return _NORM[kind](clean(value))
 
 
 class NormalizedThreat(BaseModel):

@@ -78,6 +78,7 @@ def _upsert_threats(db: Session, items: list[NormalizedThreat], source: str, now
     if ids:
         for lnk in db.scalars(select(IndicatorSource).where(IndicatorSource.indicator_id.in_(ids))):
             by_ind.setdefault(lnk.indicator_id, {})[lnk.source] = lnk
+    new_links: list[IndicatorSource] = []
     for key, it in merged.items():
         first = min(it.first_seen or now, now)
         cur = existing.get(key)
@@ -102,7 +103,7 @@ def _upsert_threats(db: Session, items: list[NormalizedThreat], source: str, now
             links = by_ind.get(row.id, {})
         link = links.get(source)
         if link is None:
-            db.add(
+            new_links.append(
                 IndicatorSource(
                     indicator_id=row.id, source=source, source_url=it.source_url,
                     first_seen=first, last_seen=now,
@@ -115,6 +116,9 @@ def _upsert_threats(db: Session, items: list[NormalizedThreat], source: str, now
         sightings[source] = now
         row.confidence = confidence_from_sightings(sightings, now)
         row.is_active = row.expiry is None or _aware(row.expiry) > now
+    # no relationship() orders the unit of work: parents must exist before FK children (Postgres)
+    db.flush()
+    db.add_all(new_links)
 
 
 def _upsert_cves(db: Session, items: list[NormalizedCve]) -> None:

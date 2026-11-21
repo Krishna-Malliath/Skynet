@@ -31,7 +31,9 @@ def _ind(
 
 def _seed(w: World, objs: list[Any]) -> None:
     with w.db() as db:
-        db.add_all(objs)
+        db.add_all(o for o in objs if not isinstance(o, IndicatorSource))
+        db.flush()  # parents first: FK children need them (Postgres enforces)
+        db.add_all(o for o in objs if isinstance(o, IndicatorSource))
         db.commit()
 
 
@@ -316,3 +318,36 @@ def test_rejected_cves_hidden_by_default(world: World) -> None:
     assert ids("?include_rejected=true") == {"CVE-2024-0001", "CVE-2024-0002"}
     body = world.client.get("/intel/cves/CVE-2024-0002", headers=h).json()
     assert body["rejected"] is True  # a direct lookup still says so, it never looks live
+
+
+def test_check_sanitizes_like_ingest(world: World) -> None:
+    _seed(world, _ind("domain", "evil.example.net", conf=0.9, sev="high"))
+    h = _h(world)
+    forms = (
+        "evil.example.net", "\uff45\uff56\uff49\uff4c.example.net",
+        "ev\u200bil.exam\u2060ple.net",
+    )
+    for raw in forms:
+        r = world.client.post("/intel/check", json={"type": "domain", "value": raw}, headers=h)
+        assert r.status_code == 200 and r.json()["found"] is True, raw
+
+
+def test_check_value_that_cleans_to_invalid_is_422(world: World) -> None:
+    h = _h(world)
+    bad = (
+        ("domain", "\u200b\u2060"), ("ip", "\uff11\uff12\uff17.0.0.1"),
+        ("domain", "\uff4c\uff4f\uff43\uff41\uff4c\uff48\uff4f\uff53\uff54"),
+    )
+    for kind, raw in bad:
+        r = world.client.post("/intel/check", json={"type": kind, "value": raw}, headers=h)
+        assert r.status_code == 422, raw
+
+
+def test_deleting_an_indicator_cascades_to_its_sources(world: World) -> None:
+    objs = _ind("ip", "5.6.7.8", sources=("a", "b"))
+    ind_id = objs[0].id
+    _seed(world, objs)
+    with world.db() as db:
+        db.delete(db.get(ThreatIndicator, ind_id))
+        db.commit()
+        assert db.query(IndicatorSource).count() == 0
