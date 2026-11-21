@@ -1,0 +1,4 @@
+*.exe
+graphify-out/
+.env
+
