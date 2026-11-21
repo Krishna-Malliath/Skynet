@@ -11,6 +11,8 @@ from gateway.auth import router as auth_router
 from gateway.events import router as events_router
 from gateway.intel.api import router as intel_router
 from gateway.ratelimit import RateLimiter, RateLimitUnavailable
+from gateway.rules.api import RulesHeaders
+from gateway.rules.api import router as rules_router
 from gateway.sensor import router as sensor_router
 from gateway.settings import Settings
 
@@ -48,11 +50,13 @@ def create_app(settings: Settings | None = None, limiter: RateLimiter | None = N
         detail = [{"loc": list(e["loc"]), "msg": e["msg"], "type": e["type"]} for e in errs]
         return JSONResponse({"detail": detail}, status_code=422)
 
+    app.add_middleware(RulesHeaders)  # no-store + nosniff on every /rules response, errors too
     app.include_router(auth_router)
     app.include_router(assets_router)
     app.include_router(sensor_router)
     app.include_router(events_router)
     app.include_router(intel_router)
+    app.include_router(rules_router)
 
     @app.get("/healthz")
     def healthz() -> dict[str, str]:

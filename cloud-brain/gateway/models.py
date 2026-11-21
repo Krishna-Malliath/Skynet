@@ -38,6 +38,8 @@ class Organization(Base):
     slug: Mapped[str] = mapped_column(String(100), unique=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    # Last allocated rule number (rule_ref SKYNET-<100000+n>); bumped by one atomic UPDATE.
+    rule_counter: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
 
 
 class User(Base):
@@ -263,3 +265,82 @@ class JobLease(Base):
     name: Mapped[str] = mapped_column(String(100), primary_key=True)
     holder: Mapped[str] = mapped_column(String(100))
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+# --- Firewall rules (tenant rules only; global rules deferred). Rule content is UNTRUSTED text:
+# it is validated by gateway.rules.validate and must be approved by a different human. There is
+# deliberately no 'active' status here: activation is deployment (signing, canary), a later unit.
+
+
+class FirewallRule(Base):
+    __tablename__ = "firewall_rules"
+    __table_args__ = (
+        UniqueConstraint("org_id", "rule_ref", name="uq_firewall_rules_org_id_rule_ref"),
+        CheckConstraint(
+            "rule_type IN ('modsecurity','dns_block')", name="ck_firewall_rules_rule_type"
+        ),
+        CheckConstraint(
+            "status IN ('draft','pending_approval','approved','rejected','disabled','archived')",
+            name="ck_firewall_rules_status",
+        ),
+        CheckConstraint(
+            "severity IN ('low','medium','high','critical')", name="ck_firewall_rules_severity"
+        ),
+        Index("ix_firewall_rules_org_id_status", "org_id", "status"),
+        Index("ix_firewall_rules_org_id_attack_category", "org_id", "attack_category"),
+        Index("ix_firewall_rules_org_id_created_at", "org_id", "created_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    org_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("organizations.id", ondelete="CASCADE")
+    )
+    rule_ref: Mapped[str] = mapped_column(String(30))  # SKYNET-100001, unique per org
+    name: Mapped[str] = mapped_column(String(255))
+    description: Mapped[str | None] = mapped_column(Text)
+    rule_type: Mapped[str] = mapped_column(String(20))
+    attack_category: Mapped[str | None] = mapped_column(String(50))
+    severity: Mapped[str] = mapped_column(String(20))
+    status: Mapped[str] = mapped_column(String(20), default="draft")
+    current_version: Mapped[int] = mapped_column(Integer, default=1)
+    is_ai_generated: Mapped[bool] = mapped_column(Boolean, default=False)
+    source_cve: Mapped[str | None] = mapped_column(String(30))
+    source_ioc_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("threat_indicators.id", ondelete="SET NULL")
+    )
+    created_by_user: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="SET NULL")
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+
+class FirewallRuleVersion(Base):
+    """Immutable content of one rule version; approval/rejection is recorded on THIS row."""
+
+    __tablename__ = "firewall_rule_versions"
+    __table_args__ = (
+        UniqueConstraint("rule_id", "version", name="uq_firewall_rule_versions_rule_id_version"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    rule_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("firewall_rules.id", ondelete="CASCADE")
+    )
+    version: Mapped[int] = mapped_column(Integer)
+    rule_content: Mapped[str] = mapped_column(Text)
+    content_sha256: Mapped[str] = mapped_column(String(64))
+    changed_by: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="SET NULL")
+    )
+    change_reason: Mapped[str | None] = mapped_column(String(500))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    approved_by: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="SET NULL")
+    )
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    rejected_by: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="SET NULL")
+    )
+    rejected_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    review_comment: Mapped[str | None] = mapped_column(String(1000))

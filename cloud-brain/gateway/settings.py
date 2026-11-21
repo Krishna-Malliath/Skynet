@@ -53,7 +53,13 @@ class Settings(BaseSettings):
     intel_tick_seconds: int = Field(default=30, ge=5, le=600)  # how often "what is due?" runs
     intel_lease_ttl_seconds: int = Field(default=900, ge=60, le=3600)  # renewed per fetch/batch
     # Extra domains/IPs (env: comma-separated) that may never become indicators; subdomains too.
+    # ADDS to the built-in set (normalize.PROTECTED_BUILTIN), which applies whatever this says.
     protected_domains: Annotated[list[str], NoDecode] = Field(default_factory=list)
+    # Rules API: write/read requests per user per minute; max request body (content <= 4 KB, but
+    # JSON escapes can expand it up to 6x).
+    rate_rules_write_per_minute: int = Field(default=60, ge=1, le=6000)
+    rate_rules_read_per_minute: int = Field(default=600, ge=1, le=60_000)
+    rules_max_body_bytes: int = Field(default=32_768, ge=4096, le=262_144)
     jwt_ttl_minutes: int = Field(default=15, ge=1, le=60)  # security-architecture doc: 15 min
 
     @field_validator("nvd_api_key", "abuseipdb_api_key", mode="before")

@@ -582,13 +582,22 @@ def test_protected_destinations() -> None:
         ("domain", "x.services.nvd.nist.gov"), ("domain", "owner.example.net"),
         ("domain", "a.owner.example.net"), ("url", "http://8.8.8.8/x"),
         ("url", "https://github.io/x"), ("url", "http://www.cisa.gov/a"),
-        ("url", "http://owner.example.net/a"),
+        ("url", "http://owner.example.net/a"), ("domain", "s3.amazonaws.com"),
+        ("domain", "s3.us-east-1.amazonaws.com"), ("domain", "github.com"),
+        ("domain", "api.github.com"), ("domain", "raw.githubusercontent.com"),
+        ("domain", "githubusercontent.com"), ("url", "https://github.com/"),
+        ("domain", "time.windows.com"), ("domain", "x.googleapis.com"), ("domain", "blogspot.com"),
+        ("domain", "ne.jp"), ("domain", "appspot.com"), ("domain", "api.aws"),
     ]:  # fmt: skip
         assert is_protected(kind, v, extra), (kind, v)
     for kind, v in [
         ("ip", "5.6.7.8"), ("domain", "evil.github.io"), ("domain", "evil.co.uk"),
         ("domain", "notowner.example.net"), ("url", "http://evil.github.io/x"),
-        ("hash", "a" * 64),
+        ("hash", "a" * 64), ("domain", "evilgoogle.com"), ("domain", "google.com.evil.tld"),
+        ("domain", "mybucket.s3.amazonaws.com"), ("domain", "evil.blogspot.com"),
+        ("url", "https://mybucket.s3.amazonaws.com/path/x"),
+        ("url", "https://github.com/evil/repo"), ("url", "https://raw.githubusercontent.com/a/b"),
+        ("url", "https://evilgoogle.com/"),
     ]:  # fmt: skip
         assert not is_protected(kind, v, extra), (kind, v)
     hosts = {urlsplit(f.url).hostname for f in FEEDS.values()}
