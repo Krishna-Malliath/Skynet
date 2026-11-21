@@ -1,21 +1,37 @@
 import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import jwt
-from fastapi import APIRouter, Depends, HTTPException, Request
+import pyotp
+from cryptography.fernet import InvalidToken
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
-from sqlalchemy import Select, select
+from sqlalchemy import Select, and_, case, delete, or_, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from gateway.models import AuditLog, Organization, User
-from gateway.security import DUMMY_HASH, create_token, decode_token, verify_password
+from gateway.models import AuditLog, MfaTokenUse, Organization, User
+from gateway.security import (
+    DUMMY_HASH,
+    create_mfa_token,
+    create_token,
+    decode_mfa_token,
+    decode_token,
+    decrypt_secret,
+    encrypt_secret,
+    verify_password,
+    verify_totp,
+)
+from gateway.settings import Settings
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 _bearer = HTTPBearer(auto_error=False)
+MFA_MAX_FAILURES = 5
+MFA_LOCK = timedelta(minutes=15)
 
 
 def get_db(request: Request) -> Iterator[Session]:
@@ -27,17 +43,28 @@ def _unauthorized() -> HTTPException:
     return HTTPException(401, "Invalid credentials", headers={"WWW-Authenticate": "Bearer"})
 
 
-def audit(db: Session, request: Request, action: str, user: User | None) -> None:
-    # Never pass passwords/tokens/request bodies here.
+def audit(
+    db: Session,
+    request: Request,
+    action: str,
+    actor: "User | Principal | None",
+    *,
+    resource_type: str = "user",
+    resource_id: uuid.UUID | None = None,
+    meta: dict[str, Any] | None = None,
+) -> None:
+    # Never pass passwords/tokens/codes/secrets/request bodies here.
+    actor_id = actor.id if isinstance(actor, User) else actor.user_id if actor else None
     db.add(
         AuditLog(
-            org_id=user.org_id if user else None,
-            user_id=user.id if user else None,
+            org_id=actor.org_id if actor else None,
+            user_id=actor_id,
             action=action,
-            resource_type="user" if user else None,
-            resource_id=user.id if user else None,
+            resource_type=resource_type if actor else None,
+            resource_id=resource_id or actor_id,
             ip_address=request.client.host if request.client else None,
             user_agent=(request.headers.get("user-agent") or "")[:255] or None,
+            meta=meta,
         )
     )
     db.commit()
@@ -53,8 +80,33 @@ class TokenOut(BaseModel):
     token_type: str = "bearer"  # noqa: S105
 
 
-@router.post("/login", response_model=TokenOut)
-def login(body: LoginIn, request: Request, db: Session = Depends(get_db)) -> TokenOut:
+class MfaChallengeOut(BaseModel):
+    mfa_required: bool = True
+    mfa_token: str
+
+
+class MfaLoginIn(BaseModel):
+    mfa_token: str = Field(max_length=2048)
+    code: str = Field(max_length=16)
+
+
+class CodeIn(BaseModel):
+    code: str = Field(max_length=16)
+
+
+class PasswordIn(BaseModel):
+    password: str = Field(max_length=256)
+
+
+class MfaSetupOut(BaseModel):
+    provisioning_uri: str
+
+
+@router.post("/login", response_model=TokenOut | MfaChallengeOut)
+def login(
+    body: LoginIn, request: Request, db: Session = Depends(get_db)
+) -> TokenOut | MfaChallengeOut:
+    settings: Settings = request.app.state.settings
     user = db.scalar(select(User).where(User.email == body.email.strip().lower()))
     # Always run one argon2 verify so unknown email and wrong password look the same.
     ok = verify_password(user.password_hash if user else DUMMY_HASH, body.password)
@@ -62,11 +114,126 @@ def login(body: LoginIn, request: Request, db: Session = Depends(get_db)) -> Tok
     if not (ok and user and user.is_active and org and org.is_active):
         audit(db, request, "user.login_failed", user)
         raise _unauthorized()
+    if user.mfa_enabled:
+        audit(db, request, "user.login_mfa_challenge", user)
+        return MfaChallengeOut(mfa_token=create_mfa_token(settings, user.id, user.org_id))
     user.last_login_at = datetime.now(UTC)
     audit(db, request, "user.login", user)  # commit also persists last_login_at
-    return TokenOut(
-        access_token=create_token(request.app.state.settings, user.id, user.org_id, user.role)
+    return TokenOut(access_token=create_token(settings, user.id, user.org_id, user.role))
+
+
+def _mfa_reserve(db: Session, user: User) -> tuple[bool, bool]:
+    """Reserve one attempt BEFORE the code is evaluated: (reserved, lock_engaged).
+
+    One atomic conditional UPDATE refuses while locked, so parallel requests cannot all pass
+    a stale check; an expired lock decays (counter restarts at 1). The 5th reserved attempt
+    locks in the same transaction. Success resets the counter, so a correct reservation is free.
+    """
+    # shortcut: no per-IP rate limiting on /auth/login and /auth/login/mfa; Redis-backed
+    # limiting is the next unit. Until then this per-user lock is the only brute-force brake.
+    now = datetime.now(UTC)
+    expired = and_(User.mfa_locked_until.is_not(None), User.mfa_locked_until <= now)
+    unlocked = or_(User.mfa_locked_until.is_(None), User.mfa_locked_until <= now)
+    res = db.execute(
+        update(User)
+        .where(User.id == user.id, unlocked)
+        .values(
+            mfa_failed_count=case((expired, 1), else_=User.mfa_failed_count + 1),
+            mfa_locked_until=case((expired, None), else_=User.mfa_locked_until),
+        )
+        .execution_options(synchronize_session=False)
     )
+    if res.rowcount != 1:
+        db.rollback()
+        return False, False
+    lock = db.execute(
+        update(User)
+        .where(
+            User.id == user.id,
+            User.mfa_failed_count >= MFA_MAX_FAILURES,
+            User.mfa_locked_until.is_(None),
+        )
+        .values(mfa_locked_until=now + MFA_LOCK)
+        .execution_options(synchronize_session=False)
+    )
+    db.commit()
+    return True, lock.rowcount == 1
+
+
+def _mfa_reset(db: Session, user: User) -> None:
+    """Clear the counter/lock; no commit (the caller commits with its own writes)."""
+    db.execute(
+        update(User)
+        .where(User.id == user.id)
+        .values(mfa_failed_count=0, mfa_locked_until=None)
+        .execution_options(synchronize_session=False)
+    )
+
+
+def _consume_totp(db: Session, settings: Settings, user: User, code: str) -> bool:
+    """Check the code and record its step (no commit: the caller commits with its own writes)."""
+    if not user.mfa_secret:
+        return False
+    try:
+        secret = decrypt_secret(settings, user.mfa_secret)
+    except InvalidToken:
+        return False
+    step = verify_totp(secret, code, user.mfa_last_step)
+    if step is None:
+        return False
+    # Conditional UPDATE so two concurrent requests cannot both consume the same step.
+    res = db.execute(
+        update(User)
+        .where(User.id == user.id, or_(User.mfa_last_step.is_(None), User.mfa_last_step < step))
+        .values(mfa_last_step=step)
+    )
+    return bool(res.rowcount == 1)
+
+
+def _mfa_user(db: Session, settings: Settings, token: str) -> tuple[User, str, datetime] | None:
+    try:
+        claims = decode_mfa_token(settings, token)
+        user_id, org_id = uuid.UUID(str(claims["sub"])), uuid.UUID(str(claims["org_id"]))
+        jti, exp = str(claims["jti"]), datetime.fromtimestamp(int(claims["exp"]), UTC)
+    except (jwt.PyJWTError, KeyError, ValueError):
+        return None
+    user = db.get(User, user_id)
+    org = db.get(Organization, org_id)
+    if not (user and org and user.is_active and org.is_active and user.org_id == org_id):
+        return None
+    return user, jti, exp
+
+
+@router.post("/login/mfa", response_model=TokenOut)
+def login_mfa(body: MfaLoginIn, request: Request, db: Session = Depends(get_db)) -> TokenOut:
+    settings: Settings = request.app.state.settings
+    found = _mfa_user(db, settings, body.mfa_token)
+    user = found[0] if found else None
+    ok = engaged = False
+    if found and user and user.mfa_enabled:
+        reserved, engaged = _mfa_reserve(db, user)
+        if not reserved:  # locked: code not evaluated, response identical to a wrong code
+            audit(db, request, "user.mfa_attempt_while_locked", user, meta={"stage": "mfa"})
+            raise _unauthorized()
+        ok = _consume_totp(db, settings, user, body.code)
+        if ok:
+            # Single use: the jti PK makes a second use fail, rolling the step back too.
+            db.execute(delete(MfaTokenUse).where(MfaTokenUse.expires_at < datetime.now(UTC)))
+            db.add(MfaTokenUse(jti=found[1], expires_at=found[2]))
+            try:
+                db.flush()
+            except IntegrityError:
+                db.rollback()
+                ok = False
+    if not (ok and user):
+        if engaged:
+            audit(db, request, "user.mfa_locked", user, meta={"stage": "mfa"})
+        audit(db, request, "user.login_failed", user, meta={"stage": "mfa"})
+        raise _unauthorized()
+    _mfa_reset(db, user)
+    user.last_login_at = datetime.now(UTC)
+    audit(db, request, "user.login", user, meta={"mfa": True})
+    return TokenOut(access_token=create_token(settings, user.id, user.org_id, user.role))
 
 
 @dataclass(frozen=True)
@@ -127,3 +294,64 @@ def require_role(*roles: str) -> Callable[[Principal], Principal]:
 @router.get("/me")
 def me(p: Principal = Depends(get_principal)) -> dict[str, str]:
     return {"id": str(p.user_id), "org_id": str(p.org_id), "role": p.role, "email": p.email}
+
+
+def _current_user(db: Session, p: Principal) -> User:
+    user = db.get(User, p.user_id)
+    if user is None:  # deleted between get_principal and here
+        raise _unauthorized()
+    return user
+
+
+@router.post("/mfa/setup", response_model=MfaSetupOut)
+def mfa_setup(
+    body: PasswordIn,
+    request: Request,
+    response: Response,
+    p: Principal = Depends(get_principal),
+    db: Session = Depends(get_db),
+) -> MfaSetupOut:
+    user = _current_user(db, p)
+    # Re-auth: a stolen bearer token alone must not be able to enrol an attacker's authenticator.
+    # shortcut: no attempt limiting on this password check; covered by the Redis rate-limit unit.
+    if not verify_password(user.password_hash, body.password):
+        audit(db, request, "user.mfa_setup_failed", user, meta={"reason": "bad_password"})
+        raise HTTPException(403, "Invalid credentials")
+    if user.mfa_enabled:
+        # No disable/reset yet; refusing stops a stolen access token from swapping the secret.
+        audit(db, request, "user.mfa_setup_failed", user, meta={"reason": "already_enabled"})
+        raise HTTPException(409, "MFA already enabled")
+    restart = user.mfa_secret is not None  # pending secret; replacing it needs the password above
+    secret = pyotp.random_base32()
+    settings: Settings = request.app.state.settings
+    user.mfa_secret = encrypt_secret(settings, secret)  # mfa_last_step stays monotonic
+    response.headers["Cache-Control"] = "no-store"
+    audit(db, request, "user.mfa_setup", user, meta={"restart": restart})
+    uri = pyotp.TOTP(secret).provisioning_uri(name=user.email, issuer_name="SKYNET")
+    return MfaSetupOut(provisioning_uri=uri)  # the only time the secret leaves the server
+
+
+@router.post("/mfa/verify")
+def mfa_verify(
+    body: CodeIn,
+    request: Request,
+    p: Principal = Depends(get_principal),
+    db: Session = Depends(get_db),
+) -> dict[str, bool]:
+    user = _current_user(db, p)
+    if user.mfa_enabled or not user.mfa_secret:
+        raise HTTPException(409, "MFA setup not pending")
+    reserved, engaged = _mfa_reserve(db, user)
+    if not reserved:
+        audit(db, request, "user.mfa_attempt_while_locked", user, meta={"stage": "verify"})
+        raise HTTPException(400, "Invalid code")
+    if not _consume_totp(db, request.app.state.settings, user, body.code):
+        if engaged:
+            audit(db, request, "user.mfa_locked", user, meta={"stage": "verify"})
+        audit(db, request, "user.mfa_verify_failed", user)
+        raise HTTPException(400, "Invalid code")
+    # Step burn + enable + counter reset commit together (audit() commits once).
+    user.mfa_enabled = True
+    _mfa_reset(db, user)
+    audit(db, request, "user.mfa_enabled", user)
+    return {"mfa_enabled": True}

@@ -3,6 +3,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+from cryptography.fernet import Fernet
 from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
@@ -17,7 +18,9 @@ from gateway.settings import Settings
 # Synthetic test-only values; real secrets come from the environment.
 TEST_SECRET = "synthetic-test-secret-not-for-real-use-0123456789"  # noqa: S105
 TEST_PASSWORD = "synthetic-Passw0rd-for-tests"  # noqa: S105
+TEST_MFA_KEY = Fernet.generate_key().decode()  # random per run, synthetic
 os.environ.setdefault("SKYNET_JWT_SECRET", TEST_SECRET)
+os.environ.setdefault("SKYNET_MFA_ENCRYPTION_KEY", TEST_MFA_KEY)
 os.environ.setdefault("SKYNET_DATABASE_URL", "sqlite:///./unused-test.db")  # lazy, never opened
 
 
@@ -34,6 +37,7 @@ class World:
 def world(tmp_path: Path) -> Iterator[World]:
     settings = Settings(
         jwt_secret=SecretStr(TEST_SECRET),
+        mfa_encryption_key=SecretStr(TEST_MFA_KEY),
         database_url=SecretStr(f"sqlite:///{tmp_path / 't.db'}"),
     )
     app = create_app(settings)
