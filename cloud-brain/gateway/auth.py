@@ -104,7 +104,7 @@ def _reserve_account_fail(
 ) -> tuple[str, str]:
     """Two-tier reserve for login/setup: per (account, source bucket), then per account globally.
 
-    The bucket tier means 5 wrong passwords lock the account only for that source /24 (/64); the
+    The bucket tier means 5 wrong passwords lock the account only for that source /24 (/48); the
     global tier bounds guessing spread over many buckets. Residual DoS: once the global cap trips,
     the account is blocked for everyone until the window ends (it needs that many failures from
     many buckets). A rejection releases whatever this call counted, so no tier leaks a slot.

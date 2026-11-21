@@ -92,26 +92,28 @@ def test_bucket_cap_blocks_own_bucket_but_not_another(rl_world: World) -> None:
     assert _login(w, EMAIL, xff="198.51.100.7").status_code == 200
 
 
-def test_ipv6_bucket_is_slash_64(rl_world: World) -> None:
+def test_ipv6_failure_bucket_is_slash_48(rl_world: World) -> None:
     w = rl_world
     _hops(w, 1)
-    for i in range(5):
-        assert _login(w, EMAIL, "wrong", xff=f"2001:db8:0:1::{i + 1}").status_code == 401
-    assert _login(w, EMAIL, xff="2001:db8:0:1:ffff::9").status_code == 429  # same /64
-    assert _login(w, EMAIL, xff="2001:db8:0:2::1").status_code == 200  # other /64
+    for i in range(5):  # five different /64s, all inside 2001:db8:0::/48
+        assert _login(w, EMAIL, "wrong", xff=f"2001:db8:0:{i + 1}::1").status_code == 401
+    assert _login(w, EMAIL, xff="2001:db8:0:ffff::9").status_code == 429  # same /48, new /64
+    assert _login(w, EMAIL, xff="2001:db8:1:1::1").status_code == 200  # other /48
 
 
-def test_source_bucket_ipv4_slash_24_and_ipv6_passthrough() -> None:
+def test_source_bucket_ipv4_slash_24_and_ipv6_slash_48() -> None:
     assert source_bucket("203.0.113.5") == source_bucket("203.0.113.250") == "203.0.113.0/24"
     assert source_bucket("203.0.114.5") != source_bucket("203.0.113.5")
     assert source_bucket(_ip(PEER, "::ffff:203.0.113.5")) == "203.0.113.0/24"  # unmapped first
-    assert source_bucket(_ip(PEER, "2001:db8:0:1::5")) == "2001:db8:0:1::/64"
+    same = source_bucket(_ip(PEER, "2001:db8:0:1::5"))
+    assert same == source_bucket(_ip(PEER, "2001:db8:0:2::5")) == "2001:db8::/48"  # /64s differ
+    assert source_bucket(_ip(PEER, "2001:db8:1:1::5")) != same  # different /48
     assert source_bucket("unknown") == "unknown"
 
 
 def test_global_cap_blocks_every_bucket(rl_world: World) -> None:
     w = rl_world
-    _fail_in_buckets(w, EMAIL, 50)  # 50 failures over 50 /24s: no bucket is near its cap
+    _fail_in_buckets(w, EMAIL, 15)  # 15 failures over 15 /24s: no bucket is near its cap
     for xff in ("198.51.100.1", "10.0.0.9", "172.16.5.5"):  # fresh and previously used buckets
         r = _login(w, EMAIL, xff=xff)  # even with the correct password
         assert r.status_code == 429 and r.json() == GENERIC_429
@@ -126,8 +128,8 @@ def test_limited_response_identical_for_known_and_unknown_email_both_tiers(
     _fail_in_bucket(w, "ghost@a.test", 5, "198.51.100")
     known = _login(w, EMAIL, "wrong", xff="203.0.113.200")
     unknown = _login(w, "ghost@a.test", "wrong", xff="198.51.100.200")
-    _fail_in_buckets(w, EMAIL, 45, first=11)  # 5 + 45 = 50 failures per account
-    _fail_in_buckets(w, "ghost@a.test", 45, first=12)
+    _fail_in_buckets(w, EMAIL, 10, first=11)  # 5 + 10 = 15 failures per account
+    _fail_in_buckets(w, "ghost@a.test", 10, first=12)
     known_g = _login(w, EMAIL, "wrong", xff="192.0.2.77")
     unknown_g = _login(w, "ghost@a.test", "wrong", xff="192.0.2.78")
     for a, b in ((known, unknown), (known_g, unknown_g)):
@@ -159,20 +161,20 @@ def test_success_not_counted_and_not_blocked_below_cap(rl_world: World) -> None:
 
 def test_global_rejection_does_not_leak_bucket_slot(rl_world: World) -> None:
     w = rl_world
-    _fail_in_buckets(w, EMAIL, 50)
+    _fail_in_buckets(w, EMAIL, 15)
     before = sorted(_keys(w, "rl:fail:login:b:*"))
-    assert len(before) == 50
+    assert len(before) == 15
     assert _login(w, EMAIL, "wrong", xff="198.51.100.1").status_code == 429
     assert sorted(_keys(w, "rl:fail:login:b:*")) == before  # fresh bucket left no slot behind
     assert w.redis is not None
     (gkey,) = _keys(w, "rl:fail:login:g:*")
-    assert w.redis.get(gkey) == "50"  # rejected hits are given back too
+    assert w.redis.get(gkey) == "15"  # rejected hits are given back too
     assert all(w.redis.get(k) == "1" for k in before)
 
 
 def test_account_under_attack_audited_once_per_window(rl_world: World) -> None:
     w = rl_world
-    _fail_in_buckets(w, EMAIL, 50)
+    _fail_in_buckets(w, EMAIL, 15)
     for i in range(3):
         assert _login(w, EMAIL, "wrong", xff=f"198.51.100.{i + 1}").status_code == 429
     assert _actions(w).count("auth.account_under_attack") == 1
@@ -182,7 +184,7 @@ def test_account_under_attack_audited_once_per_window(rl_world: World) -> None:
         ).one()
     assert row.user_id is None and row.org_id is None and row.meta == {"scope": "login"}
     # an unknown email produces the identical row shape
-    _fail_in_buckets(w, "ghost@a.test", 50, first=11)
+    _fail_in_buckets(w, "ghost@a.test", 15, first=11)
     assert _login(w, "ghost@a.test", "wrong", xff="198.51.100.9").status_code == 429
     with w.db() as db:
         rows = db.scalars(
@@ -294,12 +296,12 @@ def test_setup_global_cap_blocks_all_buckets_and_audits_once(rl_world: World) ->
     w = rl_world
     h = bearer(login(w, EMAIL))
     _hops(w, 1)
-    for i in range(50):
+    for i in range(15):
         assert _setup(w, h, "wrong", f"10.0.{i}.1").status_code == 403
     for xff in ("198.51.100.1", "198.51.101.1"):
         r = _setup(w, h, TEST_PASSWORD, xff)
         assert r.status_code == 429 and r.json() == GENERIC_429
-    assert len(_keys(w, "rl:fail:setup:b:*")) == 50  # the rejected fresh buckets left no slot
+    assert len(_keys(w, "rl:fail:setup:b:*")) == 15 # the rejected fresh buckets left no slot
     with w.db() as db:
         row = db.scalars(
             select(AuditLog).where(AuditLog.action == "auth.account_under_attack")
@@ -567,8 +569,8 @@ def test_global_fail_limit_bounds() -> None:
         "database_url": "sqlite://",
         "redis_url": "redis://:pw@localhost:6379/0",
     }
-    assert Settings.model_validate(base).rate_fail_global_limit == 50
+    assert Settings.model_validate(base).rate_fail_global_limit == 15
     with pytest.raises(ValidationError, match="rate_fail_global_limit"):
-        Settings.model_validate({**base, "rate_fail_limit": 60})  # default global 50 < 60
+        Settings.model_validate({**base, "rate_fail_limit": 20})  # default global 15 < 20
     with pytest.raises(ValidationError):
         Settings.model_validate({**base, "rate_fail_global_limit": 10_001})

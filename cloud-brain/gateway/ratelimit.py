@@ -142,14 +142,13 @@ def _ip_key(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> str:
 
 
 def source_bucket(ip: str) -> str:
-    """client_ip() output reduced to its source bucket: IPv4 /24 (IPv6 is already a /64)."""
+    """client_ip() output reduced to its failure bucket: IPv4 /24, IPv6 /48 (IP key stays /64)."""
     try:
-        addr = ipaddress.ip_address(ip)
-    except ValueError:  # an IPv6 "/64" string or the "unknown" peer: already a bucket
+        net = ipaddress.ip_network(ip, strict=False)  # plain IPv4, or an IPv6 "/64" string
+    except ValueError:  # the "unknown" peer: already a bucket
         return ip
-    if isinstance(addr, ipaddress.IPv4Address):
-        return str(ipaddress.ip_network((addr, 24), strict=False))
-    return ip
+    prefix = 24 if net.version == 4 else 48
+    return str(ipaddress.ip_network((net.network_address, prefix), strict=False))
 
 
 def client_ip(request: Request, trusted_hops: int, trusted_proxies: Sequence[str] = ()) -> str:
