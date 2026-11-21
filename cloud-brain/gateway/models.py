@@ -12,6 +12,7 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    UniqueConstraint,
     Uuid,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
@@ -111,6 +112,41 @@ class Asset(Base):
     # Only a hash is stored (R-04 in risks doc); the raw key is shown once at creation.
     sensor_key_hash: Mapped[str] = mapped_column(String(64), unique=True)
     last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    agent_version: Mapped[str | None] = mapped_column(String(64))  # from sensor heartbeat
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     config: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+
+class AttackEvent(Base):
+    """Sensor-reported event. All columns are UNTRUSTED sensor data (never rendered unescaped)."""
+
+    __tablename__ = "attack_events"
+    __table_args__ = (
+        UniqueConstraint("asset_id", "event_id", name="uq_attack_events_asset_id_event_id"),
+        Index("ix_attack_events_org_id_timestamp", "org_id", "timestamp"),
+        Index("ix_attack_events_asset_id_timestamp", "asset_id", "timestamp"),
+        Index("ix_attack_events_org_id_attack_type", "org_id", "attack_type"),
+        Index("ix_attack_events_org_id_source_ip", "org_id", "source_ip"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    asset_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("assets.id", ondelete="CASCADE"))
+    org_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("organizations.id", ondelete="CASCADE")
+    )
+    event_id: Mapped[uuid.UUID] = mapped_column(Uuid)  # sensor-chosen; idempotency key per asset
+    timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    source_ip: Mapped[str] = mapped_column(String(45))  # shortcut: INET on Postgres later
+    http_method: Mapped[str] = mapped_column(String(10))
+    destination_url: Mapped[str] = mapped_column(String(2048))
+    user_agent: Mapped[str | None] = mapped_column(String(512))
+    referer: Mapped[str | None] = mapped_column(String(2048))
+    attack_type: Mapped[str] = mapped_column(String(50))
+    rule_triggered: Mapped[str | None] = mapped_column(String(30))
+    severity: Mapped[str] = mapped_column(String(20))
+    action_taken: Mapped[str] = mapped_column(String(20))
+    payload_snippet: Mapped[str | None] = mapped_column(String(500))
+    threat_score: Mapped[int | None] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    # shortcut: no raw_log JSON, range partitioning or Redis Streams hop; add before high volume.

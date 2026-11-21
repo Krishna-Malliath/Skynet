@@ -28,6 +28,13 @@ class Settings(BaseSettings):
     rate_ip_per_minute: int = Field(default=10, ge=1, le=1000)  # all attempts, per IP/endpoint
     rate_fail_limit: int = Field(default=5, ge=1, le=1000)  # FAILED attempts per account
     rate_fail_window_seconds: int = Field(default=900, ge=60, le=86_400)
+    # Sensor API (per IP: failed key attempts; per sensor: successful requests).
+    rate_sensor_fail_per_minute: int = Field(default=20, ge=1, le=1000)
+    rate_sensor_heartbeat_per_minute: int = Field(default=6, ge=1, le=600)
+    rate_sensor_events_per_minute: int = Field(default=60, ge=1, le=6000)
+    sensor_max_body_bytes: int = Field(default=1_048_576, ge=1024, le=5_242_880)  # events cap
+    sensor_body_timeout_seconds: int = Field(default=10, ge=1, le=60)  # whole body read
+    sensor_events_per_day: int = Field(default=200_000, ge=1, le=100_000_000)  # per asset
     jwt_ttl_minutes: int = Field(default=15, ge=1, le=60)  # security-architecture doc: 15 min
 
     @field_validator("trusted_proxies", mode="before")

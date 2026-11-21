@@ -68,6 +68,21 @@ class RateLimiter:
         count, ttl = self._incr(key, window)
         return Decision(count <= limit, max(limit - count, 0), ttl)
 
+    def add(self, key: str, n: int, limit: int, window: int) -> Decision:
+        """Count n units at once (INCRBY, window anchored at the first add), within limit?
+
+        A refused add stays counted (no refund): an over-quota counter just stays over until reset.
+        """
+        try:
+            pipe = self._r.pipeline(transaction=True)
+            pipe.incrby(key, n)
+            pipe.expire(key, window, nx=True)
+            pipe.ttl(key)
+            count, _, ttl = pipe.execute()
+        except RedisError as exc:
+            raise RateLimitUnavailable from exc
+        return Decision(int(count) <= limit, max(limit - int(count), 0), max(int(ttl), 1))
+
     def release(self, key: str) -> None:
         """Give a reserved attempt back (DECR; DEL at <= 0 so a key never lingers without a TTL).
 
