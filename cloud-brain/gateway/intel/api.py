@@ -8,18 +8,20 @@ No write endpoints and no endpoint triggers a fetch (SSRF); no AI summaries.
 """
 
 import base64
+import time
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Query, Response
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import and_, exists, or_, select
+from sqlalchemy import and_, exists, func, or_, select
 from sqlalchemy.orm import Session
 
 from gateway.auth import get_db, get_principal, require_role
 from gateway.events import _bound, _decode
 from gateway.intel.normalize import CVE_RE, IndicatorType, Severity, norm_indicator
+from gateway.intel.schedule import disabled_reason, next_run_at
 from gateway.models import Cve, IndicatorSource, IntelSource, ThreatIndicator
 
 
@@ -112,6 +114,9 @@ class FeedOut(BaseModel):
     last_error: str | None
     consecutive_failures: int
     health: str = "unknown"
+    disabled_reason: str | None = None  # "missing_key" | "disabled" | null
+    next_run_at: datetime | None = None  # null: disabled or due now (never fetched)
+    indicator_count: int = 0  # indicators this source has reported
 
 
 def _encode(ts: datetime, ident: uuid.UUID) -> str:
@@ -264,10 +269,33 @@ def _health(s: IntelSource, now: datetime) -> str:
     return "ok"
 
 
+COUNTS_TTL = 60.0  # seconds: the grouped count is a full scan, so GET /feeds caches it
+_clock = time.monotonic  # patched in tests
+
+
+def _counts(request: Request, db: Session) -> dict[str, int]:
+    """Per-source indicator counts, cached in app.state (tests set intel_counts to None)."""
+    hit: tuple[float, dict[str, int]] | None = getattr(request.app.state, "intel_counts", None)
+    if hit is not None and _clock() - hit[0] < COUNTS_TTL:
+        return hit[1]
+    rows = db.execute(select(IndicatorSource.source, func.count()).group_by(IndicatorSource.source))
+    counts = {str(src): int(n) for src, n in rows}
+    request.app.state.intel_counts = (_clock(), counts)
+    return counts
+
+
 @router.get("/feeds", response_model=list[FeedOut], dependencies=[Depends(require_role("admin"))])
-def list_feeds(db: Session = Depends(get_db)) -> list[FeedOut]:
+def list_feeds(request: Request, db: Session = Depends(get_db)) -> list[FeedOut]:
     now = datetime.now(UTC)
+    counts = _counts(request, db)
     return [
-        FeedOut.model_validate(s).model_copy(update={"health": _health(s, now)})
+        FeedOut.model_validate(s).model_copy(
+            update={
+                "health": _health(s, now),
+                "disabled_reason": disabled_reason(s),
+                "next_run_at": next_run_at(s, now),
+                "indicator_count": counts.get(s.name, 0),
+            }
+        )
         for s in db.scalars(select(IntelSource).order_by(IntelSource.name))
     ]

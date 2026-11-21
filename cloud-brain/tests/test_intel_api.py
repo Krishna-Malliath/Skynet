@@ -281,7 +281,7 @@ def test_feeds_admin_only_and_health(world: World) -> None:
     assert by["bad_feed"]["consecutive_failures"] == 3
     assert set(by["ok_feed"]) == {
         "name", "source_type", "enabled", "last_fetched", "last_success", "last_error",
-        "consecutive_failures", "health",
+        "consecutive_failures", "health", "disabled_reason", "next_run_at", "indicator_count",
     }  # no reliability/ids/secrets exposed
 
 

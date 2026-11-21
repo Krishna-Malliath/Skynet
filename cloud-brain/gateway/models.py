@@ -253,3 +253,13 @@ class IntelSource(Base):
     last_error: Mapped[str | None] = mapped_column(String(200))
     consecutive_failures: Mapped[int] = mapped_column(Integer, default=0)
     reliability: Mapped[float] = mapped_column(Float, default=0.5)
+
+
+class JobLease(Base):
+    """Single-run lease for background jobs (gateway.intel.lease). An expired row is free."""
+
+    __tablename__ = "job_leases"
+
+    name: Mapped[str] = mapped_column(String(100), primary_key=True)
+    holder: Mapped[str] = mapped_column(String(100))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))

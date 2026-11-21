@@ -43,11 +43,20 @@ class Settings(BaseSettings):
     intel_max_response_bytes: int = Field(default=8_388_608, ge=1024, le=67_108_864)  # per fetch
     intel_http_timeout_seconds: int = Field(default=20, ge=1, le=120)  # connect/read, per fetch
     intel_fetch_deadline_seconds: int = Field(default=60, ge=5, le=600)  # wall clock per fetch
+    # Optional AbuseIPDB key, sent ONLY in the `Key` header; without it that feed is disabled.
+    abuseipdb_api_key: SecretStr | None = None
+    # Scheduler (python -m gateway.intel serve). Per-feed fetch intervals in seconds (5 min..24 h).
+    intel_interval_cisa_kev: int = Field(default=3600, ge=300, le=86_400)
+    intel_interval_nvd: int = Field(default=900, ge=300, le=86_400)
+    intel_interval_urlhaus: int = Field(default=3600, ge=300, le=86_400)
+    intel_interval_abuseipdb: int = Field(default=86_400, ge=300, le=86_400)
+    intel_tick_seconds: int = Field(default=30, ge=5, le=600)  # how often "what is due?" runs
+    intel_lease_ttl_seconds: int = Field(default=900, ge=60, le=3600)  # renewed per fetch/batch
     # Extra domains/IPs (env: comma-separated) that may never become indicators; subdomains too.
     protected_domains: Annotated[list[str], NoDecode] = Field(default_factory=list)
     jwt_ttl_minutes: int = Field(default=15, ge=1, le=60)  # security-architecture doc: 15 min
 
-    @field_validator("nvd_api_key", mode="before")
+    @field_validator("nvd_api_key", "abuseipdb_api_key", mode="before")
     @classmethod
     def _blank_key_is_none(cls, v: Any) -> Any:
         return None if v is None or (isinstance(v, str) and not v.strip()) else v
@@ -83,6 +92,16 @@ class Settings(BaseSettings):
     def _global_cap_covers_bucket_cap(self) -> Self:
         if self.rate_fail_global_limit < self.rate_fail_limit:
             raise ValueError("rate_fail_global_limit must be >= rate_fail_limit")
+        return self
+
+    @model_validator(mode="after")
+    def _lease_outlives_a_fetch(self) -> Self:
+        need = 2 * self.intel_fetch_deadline_seconds + self.intel_http_timeout_seconds + 30
+        if self.intel_lease_ttl_seconds <= need:
+            raise ValueError(
+                f"intel_lease_ttl_seconds must be > 2*intel_fetch_deadline_seconds + "
+                f"intel_http_timeout_seconds + 30 ({need})"
+            )
         return self
 
     @model_validator(mode="after")

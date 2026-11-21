@@ -21,11 +21,13 @@ from gateway.intel.normalize import (
     parse_dt,
     trim,
 )
+from gateway.intel.schedule import MISSING_KEY
 from gateway.settings import Settings
 from gateway.textclean import clean
 
 Parsed = NormalizedThreat | NormalizedCve
 URLHAUS_TTL = timedelta(days=30)  # PROPOSED: how long a URLhaus sighting stays active
+ABUSEIPDB_TTL = timedelta(days=7)  # PROPOSED: last report + 7 days
 NVD_KEYLESS_DELAY = 6.5  # seconds between pages without an API key (public limit: 5 req / 30 s)
 
 
@@ -50,6 +52,10 @@ class Feed(ABC):
 
     @abstractmethod
     def parse(self, body: bytes) -> list[Parsed]: ...
+
+    def disabled_reason(self, settings: Settings) -> str | None:
+        """A fixed label when the feed cannot run (e.g. its key is missing), else None."""
+        return None
 
     def has_more(self, body: bytes) -> bool:
         return False
@@ -250,4 +256,49 @@ class UrlHaus(Feed):
         return out
 
 
-FEEDS: dict[str, Feed] = {f.name: f for f in (CisaKev(), Nvd(), UrlHaus())}
+class AbuseIpDb(Feed):
+    """AbuseIPDB blacklist (keyed): {"data": [{ipAddress, abuseConfidenceScore, lastReportedAt}]}.
+    The key goes ONLY in the `Key` header. countryCode is ignored (no column for it)."""
+
+    name = "abuseipdb"
+    source_type = "blocklist"
+    url = "https://api.abuseipdb.com/api/v2/blacklist"
+    LIMIT = 10_000  # records requested (the free-plan maximum)
+    MIN_SCORE = 90  # confidenceMinimum sent, and the floor enforced on the response
+
+    def params(self, page: int, now: datetime) -> dict[str, str]:
+        return {"confidenceMinimum": str(self.MIN_SCORE), "limit": str(self.LIMIT)}
+
+    def headers(self, settings: Settings) -> dict[str, str]:
+        key = settings.abuseipdb_api_key
+        return {"Key": key.get_secret_value(), "Accept": "application/json"} if key else {}
+
+    def disabled_reason(self, settings: Settings) -> str | None:
+        return None if settings.abuseipdb_api_key else MISSING_KEY
+
+    def parse(self, body: bytes) -> list[Parsed]:
+        now = datetime.now(UTC)
+
+        def build(r: dict[str, Any]) -> Parsed:
+            ip, score = r.get("ipAddress"), r.get("abuseConfidenceScore")
+            if not isinstance(ip, str) or isinstance(score, bool) or not isinstance(score, int):
+                raise ValueError("bad record")
+            if not 0 <= score <= 100:
+                raise ValueError("bad score")
+            if score < self.MIN_SCORE:  # defense in depth: never trust the server
+                raise ValueError("below minimum score")
+            last = parse_dt(r.get("lastReportedAt"))
+            return NormalizedThreat(
+                indicator_type="ip",
+                indicator_value=ip,
+                category="abusive_ip",
+                severity="high" if score >= 95 else "medium",
+                first_seen=last,
+                expiry=(last or now) + ABUSEIPDB_TTL,  # never NULL (= never expires)
+                tags=("abuseipdb",),
+            )
+
+        return _each(_list(_json(body).get("data")), build)
+
+
+FEEDS: dict[str, Feed] = {f.name: f for f in (CisaKev(), Nvd(), UrlHaus(), AbuseIpDb())}

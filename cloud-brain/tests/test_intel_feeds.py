@@ -493,7 +493,7 @@ def test_client_does_not_follow_redirects_or_use_env_proxies(world: World) -> No
 
 
 def test_registry_urls_are_hardcoded_https() -> None:
-    assert set(FEEDS) == {"cisa_kev", "nvd", "urlhaus"}
+    assert set(FEEDS) == {"cisa_kev", "nvd", "urlhaus", "abuseipdb"}
     assert all(f.url.startswith("https://") for f in FEEDS.values())
 
 

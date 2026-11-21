@@ -3,9 +3,9 @@
 Per feed isolation: a failure is recorded on intel_sources (fixed short label) and never stops
 other feeds. Feeds only ever add/refresh rows; nothing is deleted. Re-running is safe: rows dedupe
 on (type, value) / cve_id and indicator_sources on (indicator, source).
-shortcut: no scheduler (Celery/cron comes later) and no cross-process lock; run one job at a time
-(a concurrent run can hit a unique violation, which is recorded as a failed run, not corruption;
-the first-run IntelSource insert race is handled by rollback + re-select).
+Each run holds a lease `intel:<feed>` (gateway.intel.lease) so two processes never ingest the same
+feed at once; a run that finds it held is skipped with the label "locked" (not a failure).
+The first-run IntelSource insert race is handled by rollback + re-select.
 shortcut: expiry only flips is_active (below); stale rows are never purged.
 """
 
@@ -15,24 +15,33 @@ import time
 import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import httpx
 from pydantic import ValidationError
-from sqlalchemy import select, update
+from sqlalchemy import and_, or_, select, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
-from gateway.intel.confidence import SOURCE_WEIGHTS, STALE_AFTER, confidence_from_sightings
+from gateway.intel import lease
+from gateway.intel.confidence import (
+    FRESH_WINDOW,
+    SOURCE_WEIGHTS,
+    STALE_AFTER,
+    confidence_from_sightings,
+)
 from gateway.intel.feeds import FEEDS, Feed, Parsed, ParseResult
 from gateway.intel.fetch import FetchError, RateLimited, fetch, make_client
 from gateway.intel.normalize import NormalizedCve, NormalizedThreat, is_protected
+from gateway.intel.schedule import MANUAL_DISABLED, MISSING_KEY
 from gateway.models import Cve, IndicatorSource, IntelSource, ThreatIndicator
 from gateway.settings import Settings
 
 log = logging.getLogger("skynet.intel")
 BATCH = 500
 SEV_RANK = {"low": 0, "medium": 1, "high": 2, "critical": 3}
+FRESH_RECHECK = timedelta(days=3)  # recompute_stale also revisits rows that just left FRESH_WINDOW
+_HELD: dict[str, str] = {}  # lease name -> holder of the feed runs in this process (force exit)
 
 
 def _batches(items: list[Parsed]) -> Iterator[list[Parsed]]:
@@ -52,6 +61,14 @@ class RunResult:
 
 def _aware(d: datetime) -> datetime:
     return d.replace(tzinfo=UTC) if d.tzinfo is None else d  # SQLite returns naive datetimes
+
+
+class LeaseLost(Exception):
+    """Our lease expired and another holder took it: stop at once (never write unprotected)."""
+
+
+class StopRequested(Exception):
+    """A shutdown signal interrupted a wait: end the run quietly (not a feed failure)."""
 
 
 def _upsert_threats(db: Session, items: list[NormalizedThreat], source: str, now: datetime) -> None:
@@ -160,6 +177,8 @@ def _label(exc: Exception) -> str:
     """Fixed short label only: str(exc) may carry URLs, headers or feed text."""
     if isinstance(exc, FetchError):
         return str(exc)[:200]
+    if isinstance(exc, LeaseLost):
+        return "lease lost"
     if isinstance(exc, ValueError | ValidationError):
         return "unparseable response"
     if isinstance(exc, SQLAlchemyError):
@@ -188,6 +207,20 @@ def _source_row(db: Session, feed: Feed) -> IntelSource:
     return row
 
 
+def sync_enabled(src: IntelSource, feed: Feed, settings: Settings) -> None:
+    """A feed that cannot run (no key) is disabled with a fixed reason in last_error; it is
+    re-enabled automatically once the key appears, but a manual disable is never overridden.
+    shortcut: manual = last_error "manual_disabled" (no column yet); a disable that left
+    "missing_key" in place is indistinguishable and is re-enabled when the key appears."""
+    reason = feed.disabled_reason(settings)
+    if reason:
+        src.enabled = False
+        if src.last_error != MANUAL_DISABLED:
+            src.last_error = reason
+    elif not src.enabled and src.last_error == MISSING_KEY:
+        src.enabled, src.last_error = True, None
+
+
 def _record_failure(db: Session, feed: Feed, err: str) -> None:
     """Best effort: recording a failure must never itself escape run_feed."""
     try:
@@ -204,18 +237,20 @@ def _record_failure(db: Session, feed: Feed, err: str) -> None:
 
 def _fetch_page(
     client: httpx.Client, feed: Feed, settings: Settings, page: int, now: datetime,
-    sleep: Callable[[float], None],
+    sleep: Callable[[float], object], keep: Callable[[], None],
 ) -> bytes:  # fmt: skip
     try:
         return fetch(client, feed, settings, page, now)
     except RateLimited as rl:  # honor Retry-After (capped by fetch) once; a second 429 fails
+        keep()  # renew before and after the wait: the fetch may have eaten most of the TTL
         sleep(rl.retry_after)
+        keep()
         return fetch(client, feed, settings, page, now)
 
 
 def _run_feed(
     factory: sessionmaker[Session], client: httpx.Client, feed: Feed, settings: Settings,
-    budget: int | None, sleep: Callable[[float], None],
+    budget: int | None, sleep: Callable[[float], object], keep: Callable[[], None],
 ) -> RunResult:  # fmt: skip
     cap = min(budget, settings.intel_max_rows_per_run) if budget is not None else (
         settings.intel_max_rows_per_run
@@ -226,9 +261,10 @@ def _run_feed(
     with factory() as db:
         try:
             src = _source_row(db, feed)
+            sync_enabled(src, feed, settings)
             if not src.enabled:
                 db.commit()
-                return RunResult(feed.name, ok=True, error="disabled")
+                return RunResult(feed.name, ok=True, error=src.last_error or "disabled")
             src.last_fetched = now
             db.commit()
             partial = False
@@ -236,13 +272,16 @@ def _run_feed(
                 delay = feed.page_delay(settings) if page else 0.0
                 if delay:
                     sleep(delay)
-                body = _fetch_page(client, feed, settings, page, now, sleep)
+                keep()
+                body = _fetch_page(client, feed, settings, page, now, sleep, keep)
+                keep()  # the fetch may have taken up to the whole deadline
                 parsed = feed.parse(body)
                 if isinstance(parsed, ParseResult):
                     skipped += parsed.skipped
                     partial = partial or parsed.partial
                 items: list[Parsed] = parsed[: cap - rows]
                 for chunk in _batches(items):
+                    keep()  # still the holder right before writing
                     threats = [i for i in chunk if isinstance(i, NormalizedThreat)]
                     kept = [
                         t for t in threats
@@ -252,7 +291,8 @@ def _run_feed(
                     cves = [i for i in chunk if isinstance(i, NormalizedCve)]
                     _upsert_threats(db, kept, feed.name, now)
                     _upsert_cves(db, cves)
-                    db.commit()  # bounded batch: partial progress survives a later failure
+                    db.commit()
+                    keep()  # bounded batch: partial progress survives a later failure
                 rows += len(items)
                 if rows >= cap or not feed.has_more(body):
                     break
@@ -266,10 +306,13 @@ def _run_feed(
             db.commit()
             log.info("feed %s ok rows=%d skipped=%d refused=%d", feed.name, rows, skipped, refused)
             return RunResult(feed.name, True, rows, label, skipped, refused)
+        except StopRequested:
+            return RunResult(feed.name, ok=True, rows=rows, error="stopped")
         except Exception as exc:  # noqa: BLE001 - per-feed isolation; recorded, not re-raised
             err = _label(exc)
             log.warning("feed %s failed: %s", feed.name, err)
-            _record_failure(db, feed, err)
+            if not isinstance(exc, LeaseLost):  # the feed is healthy: do not back it off
+                _record_failure(db, feed, err)
             return RunResult(feed.name, False, rows, err, skipped, refused)
 
 
@@ -279,20 +322,51 @@ def run_feed(
     feed: Feed,
     settings: Settings,
     budget: int | None = None,
-    sleep: Callable[[float], None] = time.sleep,
+    sleep: Callable[[float], object] = time.sleep,
+    recheck: Callable[[], bool] | None = None,
 ) -> RunResult:
-    """Run one feed; NEVER raises. `budget` = rows still allowed in this overall run."""
+    """Run one feed under its lease; NEVER raises. `budget` = rows still allowed in this run.
+    Lease held by someone else -> RunResult(ok=True, error="locked"), nothing fetched.
+    `recheck` (the scheduler's is_due) runs once the lease is ours: False -> "not_due" (another
+    copy just ran it), lease released, not a failure."""
+    lname, holder, ttl = f"intel:{feed.name}", uuid.uuid4().hex, settings.intel_lease_ttl_seconds
+
+    def keep() -> None:
+        with factory() as ldb:
+            if not lease.renew(ldb, lname, holder, ttl):
+                raise LeaseLost
+
     try:
-        return _run_feed(factory, client, feed, settings, budget, sleep)
+        with factory() as ldb:
+            got = lease.acquire(ldb, lname, holder, ttl)
+        if not got:
+            log.info("feed %s skipped: locked", feed.name)
+            return RunResult(feed.name, ok=True, error="locked")
+        _HELD[lname] = holder
+        try:
+            if recheck is not None and not recheck():
+                return RunResult(feed.name, ok=True, error="not_due")
+            return _run_feed(factory, client, feed, settings, budget, sleep, keep)
+        finally:
+            _HELD.pop(lname, None)
+            with contextlib.suppress(Exception), factory() as ldb:
+                lease.release(ldb, lname, holder)  # best effort; the TTL frees it anyway
     except Exception as exc:  # noqa: BLE001 - e.g. the DB is unreachable even for the session
         err = _label(exc)
         log.warning("feed %s failed: %s", feed.name, err)
         return RunResult(feed.name, ok=False, error=err)
 
 
+def release_held(factory: sessionmaker[Session]) -> None:
+    """Best effort, for a forced exit: free the feed leases this process holds."""
+    for name, holder in list(_HELD.items()):
+        with contextlib.suppress(Exception), factory() as ldb:
+            lease.release(ldb, name, holder)
+
+
 def run(
     factory: sessionmaker[Session], settings: Settings, names: list[str],
-    client: httpx.Client | None = None, sleep: Callable[[float], None] = time.sleep,
+    client: httpx.Client | None = None, sleep: Callable[[float], object] = time.sleep,
 ) -> list[RunResult]:
     own = client is None
     client = client or make_client(settings)
@@ -310,15 +384,27 @@ def run(
 
 
 def recompute_stale(factory: sessionmaker[Session], now: datetime | None = None) -> int:
-    """Recompute confidence for indicators whose newest sighting is older than STALE_AFTER, so it
-    decays without a fresh sighting. Batched, never deletes or deactivates. Returns rows changed."""
+    """Recompute confidence for indicators whose newest sighting is older than STALE_AFTER, or
+    left FRESH_WINDOW within the last FRESH_RECHECK (drops the 24 h bonus), so it decays without a
+    fresh sighting. Batched, never deletes or deactivates. Returns rows changed.
+    shortcut: a row that is neither (e.g. a corroborating source aged out while the other is
+    still < 30 d) is only revisited when its next sighting arrives or it turns 30 d old."""
     now = now or datetime.now(UTC)
-    cutoff = now - STALE_AFTER
+    cutoff, fresh_end = now - STALE_AFTER, now - FRESH_WINDOW
+    fresh_start = fresh_end - FRESH_RECHECK
     changed = 0
     last: uuid.UUID | None = None
     with factory() as db:
         while True:
-            q = select(ThreatIndicator).where(ThreatIndicator.last_seen < cutoff)
+            q = select(ThreatIndicator).where(
+                or_(
+                    ThreatIndicator.last_seen < cutoff,
+                    and_(
+                        ThreatIndicator.last_seen < fresh_end,
+                        ThreatIndicator.last_seen >= fresh_start,
+                    ),
+                )
+            )
             if last is not None:
                 q = q.where(ThreatIndicator.id > last)
             rows = list(db.scalars(q.order_by(ThreatIndicator.id).limit(BATCH)))

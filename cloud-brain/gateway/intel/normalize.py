@@ -40,8 +40,10 @@ PROTECTED_IPS = frozenset({"8.8.8.8", "8.8.4.4", "1.1.1.1", "1.0.0.1", "9.9.9.9"
 PROTECTED_SUFFIXES = frozenset(  # protected only when used as the WHOLE domain
     {"co.uk", "org.uk", "com.au", "github.io", "amazonaws.com", "cloudfront.net", "herokuapp.com"}
 )
-# the three feed hosts (+ subdomains); a test pins this against FEEDS
-FEED_HOSTS = frozenset({"www.cisa.gov", "services.nvd.nist.gov", "urlhaus.abuse.ch"})
+# the feed hosts (+ subdomains); a test pins this against FEEDS
+FEED_HOSTS = frozenset(
+    {"www.cisa.gov", "services.nvd.nist.gov", "urlhaus.abuse.ch", "api.abuseipdb.com"}
+)
 
 
 def norm_ip(v: str) -> str:
