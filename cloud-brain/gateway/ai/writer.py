@@ -11,6 +11,7 @@ retried with looser rules.
 import ipaddress
 import json
 import re
+import time
 import uuid
 from collections import Counter
 from dataclasses import dataclass
@@ -143,9 +144,33 @@ def _literals(op: str, arg: str, s: Settings) -> list[str] | None:
     return words if all(len(w) >= s.ai_min_literal_chars for w in words) else None
 
 
-def _matches(op: str, arg: str, t: str) -> bool:
+STR_CAP = 256  # longest string a model-supplied pattern is ever run against
+MAX_WHOLE = 200  # real paths / user agents / hosts checked per candidate
+MAX_LINES = 100  # cited payload lines checked per candidate
+
+
+class TooCostly(Exception):
+    """A candidate used up its matching budget: dropped (fail closed), reason `too_costly`."""
+
+
+class _Budget:
+    """Python's `re` cannot be interrupted, so the work is bounded BEFORE it runs: every string
+    is capped at STR_CAP, the characters matched per candidate are limited and a per-run
+    monotonic deadline is checked between matches."""
+
+    def __init__(self, chars: int, deadline: float) -> None:
+        self.chars, self.deadline = chars, deadline
+
+    def charge(self, n: int) -> None:
+        self.chars -= n
+        if self.chars < 0 or time.monotonic() > self.deadline:
+            raise TooCostly
+
+
+def _matches(op: str, arg: str, t: str, b: _Budget) -> bool:
     """Would this operator fire on the plain string `t`? Case-insensitive; fails CLOSED."""
-    t, low = t.lower(), arg.lower()
+    t, low = t[:STR_CAP].lower(), arg.lower()
+    b.charge(len(t) + 1)
     if op == "rx":
         try:
             return re.search(arg, t, re.I) is not None
@@ -164,7 +189,7 @@ def _matches(op: str, arg: str, t: str) -> bool:
     return False
 
 
-def _protected(op: str, arg: str, s: Settings) -> bool:
+def _protected(op: str, arg: str, s: Settings, b: _Budget) -> bool:
     """Evaluate the operator against every protected path (and path/x) and domain: a regex,
     hex escape, class or alternation cannot hide a protected target from this."""
     probes: list[str] = []
@@ -172,10 +197,10 @@ def _protected(op: str, arg: str, s: Settings) -> bool:
         probes += [p, p + "/x"]
     for d in (*s.protected_domains, *PROTECTED_BUILTIN, *PROTECTED_HOSTS):
         probes += [d, "www." + d, d + "/x"]
-    return any(_matches(op, arg, t) for t in probes)
+    return any(_matches(op, arg, t, b) for t in probes)
 
 
-def _weak(c: Cand, s: Settings, prompt: Prompt) -> str | None:
+def _weak(c: Cand, s: Settings, prompt: Prompt, b: _Budget) -> str | None:
     """Protected targets, specificity floor and grounding in the evidence the model was given."""
     if c.rule_type == "dns_block":
         return None if c.content in prompt.domains else "unsupported_by_evidence"
@@ -189,7 +214,7 @@ def _weak(c: Cand, s: Settings, prompt: Prompt) -> str | None:
     names = {v.split(":", 1)[0] for v in toks[0][0].split("|")}
     if op != "ipMatch" and not names <= _AI_VARS:
         return "variable_not_allowed"  # no REQUEST_HEADERS (user agents), no whole-path matching
-    if op != "ipMatch" and _protected(op, arg, s):
+    if op != "ipMatch" and _protected(op, arg, s, b):
         return "protected"
     if op in ("detectSQLi", "detectXSS"):
         return "too_broad"  # matches a whole attack class, not a concrete string
@@ -218,9 +243,10 @@ def _weak(c: Cand, s: Settings, prompt: Prompt) -> str | None:
     # the rule itself must FIRE on the cited payloads and must NOT fire on real traffic. Strings
     # are short (capped payload / path / UA / host) and the validator bounds the regex structure.
     cited = [prompt.payload[e] for e in c.evidence if e in prompt.payload]
-    if not any(_matches(op, arg, ln[:1000]) for t in cited for ln in t.split("\n")):
+    lines = [ln for t in cited for ln in t.split("\n")][:MAX_LINES]
+    if not any(_matches(op, arg, ln, b) for ln in lines):
         return "ungrounded"
-    if any(_matches(op, arg, w[:1000]) for w in sorted(prompt.whole)[:1000]):
+    if any(_matches(op, arg, w, b) for w in sorted(prompt.whole)[:MAX_WHOLE]):
         return "matches_legit_traffic"
     return None
 
@@ -245,6 +271,7 @@ def process(
     max_candidates: int,
 ) -> Outcome:
     cands = parse_output(text)
+    deadline = time.monotonic() + s.ai_match_deadline_seconds  # all matching of this run
     rej: Counter[str] = Counter()
     seen = {
         _norm(content, rtype)
@@ -264,7 +291,7 @@ def process(
         if n >= max_candidates:
             rej["over_limit"] += 1
             continue
-        why = _reject(c, s, prompt, request, seen)
+        why = _reject(c, s, prompt, request, seen, deadline)
         if why is None:
             ev = _origin(c, prompt, run_id, model_id)
             try:
@@ -295,7 +322,23 @@ def process(
     return Outcome(len(cands), accepted, dict(rej))
 
 
-def _reject(c: Cand, s: Settings, prompt: Prompt, request: Request, seen: set[str]) -> str | None:
+def _reject(
+    c: Cand, s: Settings, prompt: Prompt, request: Request, seen: set[str],
+    deadline: float | None = None,
+) -> str | None:
+    budget = _Budget(
+        s.ai_match_budget_chars,
+        time.monotonic() + s.ai_match_deadline_seconds if deadline is None else deadline,
+    )
+    try:
+        return _reject_inner(c, s, prompt, request, seen, budget)
+    except TooCostly:
+        return "too_costly"
+
+
+def _reject_inner(
+    c: Cand, s: Settings, prompt: Prompt, request: Request, seen: set[str], budget: _Budget
+) -> str | None:
     if not c.evidence:
         return "no_evidence"
     if any(e not in prompt.refs for e in c.evidence):
@@ -308,7 +351,7 @@ def _reject(c: Cand, s: Settings, prompt: Prompt, request: Request, seen: set[st
     errs = validate_rule(c.rule_type, pre, PROVISIONAL_REF, _extra(request))
     if errs:
         return "v:" + errs[0].code
-    why = _weak(c, s, prompt)
+    why = _weak(c, s, prompt, budget)
     if why:
         return why
     if _norm(c.content, c.rule_type) in seen:

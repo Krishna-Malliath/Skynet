@@ -95,6 +95,8 @@ class Settings(BaseSettings):
     ai_http_timeout_seconds: int = Field(default=30, ge=1, le=120)  # connect/read
     ai_run_deadline_seconds: int = Field(default=60, ge=5, le=300)  # wall clock of the call
     ai_max_response_bytes: int = Field(default=262_144, ge=1024, le=2_097_152)
+    ai_match_budget_chars: int = Field(default=20_000, ge=1000, le=1_000_000)  # per candidate
+    ai_match_deadline_seconds: int = Field(default=5, ge=1, le=60)  # per run, rule matching
     ai_max_concurrent_runs: int = Field(default=4, ge=1, le=64)  # process-wide model calls
     ai_rate_user_per_hour: int = Field(default=10, ge=1, le=1000)
     ai_rate_org_per_hour: int = Field(default=30, ge=1, le=10_000)

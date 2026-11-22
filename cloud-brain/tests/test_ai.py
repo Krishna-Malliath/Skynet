@@ -31,7 +31,16 @@ from gateway.models import (
 )
 from gateway.security import hash_password
 
-from conftest import TEST_PASSWORD, World, _build, bearer, login
+from conftest import (
+    TEST_MFA_KEY,
+    TEST_PASSWORD,
+    TEST_REDIS_URL,
+    TEST_SECRET,
+    World,
+    _build,
+    bearer,
+    login,
+)
 
 OP, ADMIN, ADMIN2, ADMIN3, VIEWER, ADMIN_B = (
     "op@a.test", "admin@a.test", "admin2@a.test", "admin3@a.test", "viewer@a.test",
@@ -1172,3 +1181,66 @@ def test_regex_matching_a_real_path_is_dropped(w: World) -> None:
 
 def test_regex_that_matches_the_payload_and_no_real_traffic_is_accepted(w: World) -> None:
     assert one(w, _rx(r"union\s+select"), n=1)["accepted"] == 1
+
+
+def _mini(payload: str, whole: set[str] | None = None) -> Any:
+    import types
+
+    from gateway.ai.prompt import Prompt
+    from gateway.settings import Settings
+
+    s = Settings.model_validate(
+        {"jwt_secret": TEST_SECRET, "mfa_encryption_key": TEST_MFA_KEY, "env": "dev",
+         "database_url": "sqlite://", "redis_url": TEST_REDIS_URL}
+    )  # fmt: skip
+    req = types.SimpleNamespace(app=types.SimpleNamespace(state=types.SimpleNamespace(settings=s)))
+    p = Prompt("", "", "h", {"e1": ("e", "x")}, payload={"e1": payload}, whole=whole or set())
+    return s, req, p
+
+
+EXPENSIVE = r"\s+a{0,15}b{0,15}needle12"  # one unbounded + bounded repeats (product 256)
+
+
+def test_worst_case_validator_accepted_regex_is_fast_and_budgeted() -> None:
+    import time
+
+    from gateway.ai.writer import Cand, _Budget, _matches, _reject
+    from gateway.rules.validate import validate_rule
+
+    content = _rx(EXPENSIVE)
+    assert validate_rule("modsecurity", content.replace("@@ID@@", "1000001"), "SKYNET-100001") == []
+    # raw cost of the allowed shape on max-length hostile strings, all of the budget spent
+    hostile = " " * 128 + "a" * 128
+    b = _Budget(10**9, time.monotonic() + 60)
+    t0 = time.monotonic()
+    for _ in range(100):
+        assert _matches("rx", EXPENSIVE, hostile * 3, b) is False  # cut to 256 chars
+    assert time.monotonic() - t0 < 2.0
+    # through the real filter: the cited payload has 99 hostile lines then the grounded line
+    payload = "\n".join([hostile * 2] * 99 + ["needle12"])
+    s, req, prompt = _mini(payload)
+    cand = Cand(
+        name="x", description="", rule_type="modsecurity", attack_category="sqli",
+        severity="high", content=content, evidence=["e1"],
+    )  # fmt: skip
+    t0 = time.monotonic()
+    assert _reject(cand, s, prompt, req, set()) == "too_costly"  # 99 x 256 chars > the budget
+    assert time.monotonic() - t0 < 2.0
+
+
+def test_deadline_between_matches_is_too_costly() -> None:
+    from gateway.ai.writer import Cand, _reject
+
+    s, req, prompt = _mini("1 union select x")
+    cand = Cand(
+        name="x", description="", rule_type="modsecurity", attack_category="sqli",
+        severity="high", content=_rx(r"union\s+select"), evidence=["e1"],
+    )  # fmt: skip
+    assert _reject(cand, s, prompt, req, set(), deadline=0.0) == "too_costly"  # already past
+    assert _reject(cand, s, prompt, req, set()) is None  # same candidate, normal budget
+
+
+def test_match_caps_are_fixed_numbers() -> None:
+    from gateway.ai import writer
+
+    assert (writer.STR_CAP, writer.MAX_WHOLE, writer.MAX_LINES) == (256, 200, 100)
