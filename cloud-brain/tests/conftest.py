@@ -48,11 +48,13 @@ def db_url(tmp_path: Path) -> Iterator[str]:
     admin = create_engine(TEST_DB_URL, isolation_level="AUTOCOMMIT")
     with admin.connect() as c:
         c.execute(text(f'CREATE SCHEMA "{schema}"'))
-    url = make_url(TEST_DB_URL).update_query_dict({"options": f"-csearch_path={schema}"})
+    opts = f"-csearch_path={schema} -clock_timeout=5000"  # a lock wait fails after 5 s, no hang
+    url = make_url(TEST_DB_URL).update_query_dict({"options": opts})
     try:
         yield url.render_as_string(hide_password=False)
     finally:
         with admin.connect() as c:
+            c.execute(text("SET lock_timeout = '15s'"))  # an unclosed test session must fail loudly
             c.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
         admin.dispose()
 
@@ -70,8 +72,14 @@ class World:
         self.redis, self.server = redis, server
 
     def db(self) -> Session:
+        """A NEW session. Use it as `with w.db() as db:` or via rows(): a session left open
+        keeps its transaction (and table locks) alive, which blocks DROP SCHEMA on Postgres."""
         session: Session = self.app.state.session_factory()
         return session
+
+    def rows(self, stmt: Any) -> list[Any]:
+        with self.db() as db:
+            return list(db.scalars(stmt))
 
 
 def _build(db_url: str, **limits: Any) -> Iterator[World]:
