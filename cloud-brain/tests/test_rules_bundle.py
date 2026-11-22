@@ -243,3 +243,15 @@ def test_refuses_to_sign_bad_input() -> None:
     assert label(lambda: make(s, rules=[dup, dup])) == "malformed"
     # one bad rule among good ones refuses the WHOLE bundle
     assert label(lambda: make(s, rules=[spec(1), spec(2, body=bad)])) == "invalid_rule"
+
+
+def test_size_and_node_caps_apply_before_canonicalization() -> None:
+    s = new_signer()
+    b = make(s)
+    m = copy.deepcopy(b.manifest)
+    m["rules"][0]["body"] = "A" * 5_000_000  # raw size
+    assert label(lambda: check(s, b, manifest=m)) == "malformed"
+    m = copy.deepcopy(b.manifest)
+    m["required_node_settings"].update({f"k{i}": 1 for i in range(25_000)})  # node count
+    assert label(lambda: check(s, b, manifest=m)) == "malformed"
+    check(s, b)  # a normal bundle is nowhere near the caps

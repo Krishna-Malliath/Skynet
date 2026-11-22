@@ -85,7 +85,7 @@ def test_viewer_can_read_but_not_write(world: World) -> None:
     assert world.client.get("/assets", headers=h).status_code == 200
 
 
-def test_operator_can_create_and_patch(world: World) -> None:
+def test_operator_can_patch_but_not_create(world: World) -> None:
     with world.db() as db:
         org = db.scalars(select(Organization).where(Organization.slug == "org-a")).one()
         db.add(
@@ -97,7 +97,10 @@ def test_operator_can_create_and_patch(world: World) -> None:
             )
         )
         db.commit()
-    a = _create(world, "op@a.test")
+    # sensor keys steer rollouts: an operator may not mint one, only manage existing assets
+    r = world.client.post("/assets", json=NEW, headers=bearer(login(world, "op@a.test")))
+    assert r.status_code == 403
+    a = _create(world)
     r = world.client.patch(
         f"/assets/{a['id']}",
         json={"is_active": False, "config": {"mode": "detect"}},

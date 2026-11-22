@@ -12,6 +12,8 @@ from gateway.security import hash_sensor_key, new_sensor_key
 
 router = APIRouter(prefix="/assets", tags=["assets"])
 _writer = Depends(require_role("admin", "operator"))
+# Sensor keys steer rollouts (pull/ack/auto-rollback): only an admin may mint one.
+_key_minter = Depends(require_role("admin"))
 
 
 MAX_CONFIG_BYTES = 16384
@@ -80,7 +82,7 @@ def _get_or_404(scope: TenantScope, asset_id: uuid.UUID) -> Asset:
 def create_asset(
     body: AssetIn,
     request: Request,
-    p: Principal = _writer,
+    p: Principal = _key_minter,
     scope: TenantScope = Depends(get_scope),
 ) -> AssetCreated:
     key = new_sensor_key()

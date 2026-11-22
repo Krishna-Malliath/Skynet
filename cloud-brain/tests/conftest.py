@@ -24,6 +24,7 @@ from gateway.settings import Settings
 TEST_SECRET = "synthetic-test-secret-not-for-real-use-0123456789"  # noqa: S105
 TEST_PASSWORD = "synthetic-Passw0rd-for-tests"  # noqa: S105
 TEST_MFA_KEY = Fernet.generate_key().decode()  # random per run, synthetic
+os.environ.setdefault("SKYNET_ENV", "dev")  # the default is prod; tests opt in to dev
 os.environ.setdefault("SKYNET_JWT_SECRET", TEST_SECRET)
 os.environ.setdefault("SKYNET_MFA_ENCRYPTION_KEY", TEST_MFA_KEY)
 PEER = "192.0.2.10"
@@ -78,6 +79,7 @@ def _build(db_url: str, **limits: Any) -> Iterator[World]:
         {
             "jwt_secret": TEST_SECRET,
             "mfa_encryption_key": TEST_MFA_KEY,
+            "env": "dev",
             "database_url": db_url,
             "redis_url": TEST_REDIS_URL,
             **limits,

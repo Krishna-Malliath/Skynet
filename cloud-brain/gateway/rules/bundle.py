@@ -112,23 +112,38 @@ def _is_int(v: Any) -> bool:
     return isinstance(v, int) and not isinstance(v, bool)
 
 
-def _too_deep(v: Any, limit: int = 6) -> bool:
-    """Iterative (no recursion): True if containers nest deeper than `limit` (a real bundle: 4)."""
+MAX_NODES = 20_000  # containers + leaves in a whole manifest (a real 500-rule one has ~4,000)
+MAX_CHARS = 4_194_304  # total string length (500 rules x 4 KB bodies + overhead is ~2.5 MB)
+
+
+def _too_big(v: Any, limit: int = 6) -> bool:
+    """Iterative (no recursion): True if containers nest deeper than `limit` (a real bundle: 4)
+    or hold more than MAX_NODES items / MAX_CHARS characters. Runs BEFORE canonical()."""
     stack = [(v, 1)]
+    nodes = chars = 0
     while stack:
         item, depth = stack.pop()
-        if isinstance(item, dict | list):
+        nodes += 1
+        if nodes > MAX_NODES:
+            return True
+        if isinstance(item, str):
+            chars += len(item)
+            if chars > MAX_CHARS:
+                return True
+        elif isinstance(item, dict | list):
             if depth > limit:
                 return True
             kids = item.values() if isinstance(item, dict) else item
             stack.extend((x, depth + 1) for x in kids)
+            if isinstance(item, dict):
+                nodes += len(item)  # keys
     return False
 
 
 def _shape(b: Mapping[str, Any]) -> None:
     """Exact keys and types; anything else is malformed (the signature covers extras anyway)."""
     if isinstance(b, dict) and (
-        _too_deep(b) or (isinstance(b.get("rules"), list) and len(b["rules"]) > MAX_RULES)
+        _too_big(b) or (isinstance(b.get("rules"), list) and len(b["rules"]) > MAX_RULES)
     ):  # bounded BEFORE canonical() or any recursion-prone work
         raise BundleError("malformed")
     ok = (

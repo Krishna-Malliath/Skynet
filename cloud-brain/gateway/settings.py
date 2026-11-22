@@ -1,7 +1,7 @@
 import base64
 import binascii
 import ipaddress
-from typing import Annotated, Any, Self
+from typing import Annotated, Any, Literal, Self
 from urllib.parse import urlsplit
 
 from cryptography.fernet import Fernet
@@ -13,7 +13,7 @@ class Settings(BaseSettings):
     # Env vars only (SKYNET_*); never put secrets in code.
     model_config = SettingsConfigDict(env_prefix="SKYNET_")
 
-    env: str = "dev"
+    env: Literal["dev", "test", "prod"] = "prod"  # unset = prod: the strict checks apply
     service_name: str = "gateway"
     # Required, no default: Settings() raises if missing. SecretStr keeps it out of repr/logs.
     jwt_secret: SecretStr = Field(min_length=32)
@@ -73,6 +73,7 @@ class Settings(BaseSettings):
     # least rollout_min_sample acks arrived.
     rollout_failure_ratio: float = Field(default=0.2, gt=0, le=1, allow_inf_nan=False)
     rollout_min_sample: int = Field(default=3, ge=1, le=1000)
+    killswitch_cooldown_hours: int = Field(default=24, ge=0, le=720)  # trigger may self-release
     rollout_min_remaining_hours: int = Field(default=24, ge=1, le=720)  # promote needs this left
     rollout_min_applied: int = Field(default=1, ge=1, le=1000)  # distinct applied acks per stage
     rollout_soak_seconds: int = Field(default=0, ge=0, le=604_800)  # min time in a stage

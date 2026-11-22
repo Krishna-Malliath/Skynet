@@ -489,7 +489,7 @@ def test_failures_below_ratio_do_not_roll_back(dw: World) -> None:
     assert (get_dep(dw, second)["applied"], get_dep(dw, second)["failed"]) == (5, 1)
     assert promote(dw, second).status_code == 409  # any failed ack blocks promotion
     rows = dw.db().scalars(select(AuditLog))
-    blocked = [x for x in rows if x.action == "deploy.ack_failed_blocking"]
+    blocked = [x for x in rows if x.action == "deploy.ack_failed"]
     assert len(blocked) == 1 and blocked[0].org_id == org_id(dw)
 
 
@@ -507,7 +507,7 @@ def test_auto_path_never_mints_an_empty_killswitch_bundle(dw: World) -> None:
     assert promote(dw, only).status_code == 409
 
 
-def test_failed_acks_of_new_sensors_only_block_promotion(dw: World) -> None:
+def test_untrusted_acks_neither_unlock_nor_block_promotion(dw: World) -> None:
     a, b = approved(dw), approved(dw)
     go_live(dw, [a])
     second = promote(dw, stage(dw, [a, b])).json()
@@ -517,35 +517,16 @@ def test_failed_acks_of_new_sensors_only_block_promotion(dw: World) -> None:
         if in_cohort(uuid.UUID(second["id"]), nid, second["stage_percent"]):
             assert pull(dw, h).json()["status"] == "bundle"
             fresh.append(h)
-    for h in fresh:
+    assert ack(dw, fresh[0], 2).status_code == 200  # applied, untrusted
+    assert promote(dw, second).status_code == 409  # does not unlock promotion
+    for h in fresh[1:]:
         assert ack(dw, h, 2, "failed", "apply_failed").status_code == 200
-    assert get_dep(dw, second)["status"] == "canary" and get_dep(dw, second)["failed"] == 3
-    assert statuses(dw) == {1: "active", 2: "canary"}
-    assert promote(dw, second).status_code == 409  # still blocks promotion
-    assert "deploy.auto_rollback" not in {x.action for x in dw.db().scalars(select(AuditLog))}
-
-
-def test_unrecoverable_auto_rollback_is_audited_and_blocks_rollout(dw: World) -> None:
-    a, b = approved(dw), approved(dw)
-    go_live(dw, [a])
-    second = promote(dw, stage(dw, [a, b])).json()
-    h1, h2 = served(dw, second), served(dw, second)
-    dw.app.state.signer = None  # signing became impossible
-    assert ack(dw, h1, 2, "failed", "apply_failed").status_code == 200
-    assert ack(dw, h2, 2, "failed", "apply_failed").status_code == 200
-    assert get_dep(dw, second)["status"] == "aborted"
-    assert "deploy.auto_unrecoverable" in {x.action for x in dw.db().scalars(select(AuditLog))}
-    assert promote(dw, second).status_code in (409, 503)
-
-
-def test_single_failed_node_never_rolls_back(dw: World) -> None:
-    a, b = approved(dw), approved(dw)
-    go_live(dw, [a])
-    second = promote(dw, stage(dw, [a, b])).json()
-    dw.settings.rollout_min_sample = 1  # ratio would trip, but only ONE distinct node failed
-    assert ack(dw, served(dw, second), 2, "failed", "other").status_code == 200
-    assert get_dep(dw, second)["status"] == "canary"
-    assert promote(dw, second).status_code == 409
+    assert get_dep(dw, second)["status"] == "canary" and get_dep(dw, second)["failed"] == 2
+    assert statuses(dw) == {1: "active", 2: "canary"}  # no rollback
+    settle(dw, second)  # one trusted applied ack: promotion works despite the untrusted failures
+    assert promote(dw, second).status_code == 200
+    acts = [x.action for x in dw.db().scalars(select(AuditLog))]
+    assert "deploy.auto_rollback" not in acts and acts.count("deploy.ack_failed") == 2
 
 
 def test_ack_uniqueness_validation_and_tenant_isolation(dw: World) -> None:
@@ -672,6 +653,9 @@ def test_limiter_down_fails_closed(dw: World, monkeypatch: pytest.MonkeyPatch) -
     assert ks.status_code == 201 and ks.json()["kind"] == "killswitch"
     assert "deploy.killswitch_limiter_down" in {x.action for x in dw.db().scalars(select(AuditLog))}
     assert call(dw, ADMIN, "POST", "/deployments/killswitch/release").status_code == 503
+    assert call(dw, ADMIN3, "POST", "/deployments/killswitch").status_code == 409  # engaged
+    down = [x for x in dw.db().scalars(select(AuditLog)) if x.action.endswith("limiter_down")]
+    assert len(down) == 1  # deduped: one row per user per minute
 
 
 def test_rate_limits_apply_to_admins_and_nodes(db_url: str) -> None:
@@ -813,6 +797,7 @@ def test_expired_serving_bundle_is_reported_and_can_be_reissued(dw: World) -> No
     assert new["seq"] == 2 and new["kind"] == "rollback" and new["status"] == "active"
     assert new["manifest"]["rules"] == first["manifest"]["rules"]
     assert statuses(dw) == {1: "superseded", 2: "active"}
+    assert new["previous_active_id"] is None  # inherits the target's last known good
     assert agent_verify(dw, pull(dw, h), min_seq=1)["seq"] == 2
     assert call(dw, ADMIN3, "POST", f"/deployments/{first['id']}/reissue").status_code == 409
     assert call(dw, ADMIN_B, "POST", f"/deployments/{new['id']}/reissue").status_code == 404
@@ -845,9 +830,19 @@ def test_no_eligible_admin_is_a_clear_409(dw: World) -> None:
 def test_killswitch_releaser_must_differ_from_the_trigger(dw: World) -> None:
     go_live(dw, [approved(dw)])
     assert call(dw, ADMIN3, "POST", "/deployments/killswitch").status_code == 201
-    for who in (ADMIN3, ADMIN2):  # trigger; approver of the set it replaced
-        assert call(dw, who, "POST", "/deployments/killswitch/release").status_code == 403
-    assert call(dw, ADMIN, "POST", "/deployments/killswitch/release").status_code == 200
+    # the trigger may not release inside the cooldown; any other admin (even an approver) may
+    assert call(dw, ADMIN3, "POST", "/deployments/killswitch/release").status_code == 403
+    assert call(dw, ADMIN2, "POST", "/deployments/killswitch/release").status_code == 200
+    assert "deploy.killswitch_release" in {x.action for x in dw.db().scalars(select(AuditLog))}
+
+
+def test_killswitch_trigger_break_glass_after_cooldown(dw: World) -> None:
+    go_live(dw, [approved(dw)])
+    assert call(dw, ADMIN3, "POST", "/deployments/killswitch").status_code == 201
+    dw.settings.killswitch_cooldown_hours = 0  # cooldown over
+    assert call(dw, ADMIN3, "POST", "/deployments/killswitch/release").status_code == 200
+    acts = {x.action for x in dw.db().scalars(select(AuditLog))}
+    assert "deploy.killswitch_release_breakglass" in acts
 
 
 def test_create_serializes_on_the_org_row_and_still_works(dw: World) -> None:
@@ -890,3 +885,70 @@ def test_startup_fails_without_a_signing_key_outside_dev() -> None:
     with pytest.raises(RuntimeError, match="SIGNING_KEY"):
         create_app(Settings.model_validate(base))
     assert create_app(Settings.model_validate({**base, **SIGN})) is not None
+
+
+def test_reissue_refuses_while_a_deployment_is_pending(dw: World) -> None:
+    a, b = approved(dw), approved(dw)
+    first = go_live(dw, [a])
+    pending = stage(dw, [a, b])
+    assert call(dw, ADMIN3, "POST", f"/deployments/{first['id']}/reissue").status_code == 409
+    assert statuses(dw) == {1: "active", 2: "staged"} and pending["status"] == "staged"
+
+
+def test_rollback_refused_when_last_known_good_is_the_same_set(dw: World) -> None:
+    a = approved(dw)
+    go_live(dw, [a])
+    second = go_live(dw, [a])  # same rule set, new bundle
+    r = call(dw, ADMIN, "POST", f"/deployments/{second['id']}/rollback")
+    assert r.status_code == 409 and "same rule set" in r.json()["detail"]
+    assert statuses(dw) == {1: "superseded", 2: "active"}
+
+
+def test_create_with_no_eligible_admin_is_a_clear_409(dw: World) -> None:
+    rid = approved(dw)  # author OP, approver ADMIN2
+    with dw.db() as db:
+        db.execute(update(User).where(User.email.in_([ADMIN, ADMIN3])).values(is_active=False))
+        db.commit()
+    r = deploy(dw, [rid], ADMIN2)
+    assert r.status_code == 409 and "eligible" in r.json()["detail"]
+
+
+def test_aborted_deployment_that_served_nodes_can_be_rolled_back(dw: World) -> None:
+    a, b = approved(dw), approved(dw)
+    go_live(dw, [a])
+    second = promote(dw, stage(dw, [a, b])).json()
+    h1, h2 = served(dw, second), served(dw, second)
+    key = dw.app.state.signer
+    dw.app.state.signer = None  # auto-rollback cannot sign: aborts
+    ack(dw, h1, 2, "failed", "apply_failed")
+    ack(dw, h2, 2, "failed", "apply_failed")
+    assert get_dep(dw, second)["status"] == "aborted"
+    dw.app.state.signer = key  # key is back: an admin reverses what the nodes run
+    r = call(dw, ADMIN, "POST", f"/deployments/{second['id']}/rollback")
+    assert r.status_code == 201 and r.json()["seq"] == 3
+    assert statuses(dw) == {1: "superseded", 2: "rolled_back", 3: "active"}
+    never = stage(dw, [a, b])  # staged then aborted: no node ever pulled it
+    call(dw, ADMIN, "POST", f"/deployments/{never['id']}/abort")
+    assert call(dw, ADMIN, "POST", f"/deployments/{never['id']}/rollback").status_code == 409
+
+
+def test_failed_ack_on_the_active_deployment_is_audited(dw: World) -> None:
+    go_live(dw, [approved(dw)])
+    _, h = node(dw)
+    assert pull(dw, h).json()["status"] == "bundle"
+    assert ack(dw, h, 1, "failed", "health_check_failed").status_code == 200
+    rows = [x for x in dw.db().scalars(select(AuditLog)) if x.action == "deploy.ack_failed_active"]
+    meta = rows[0].meta
+    assert len(rows) == 1 and meta is not None and meta["reason"] == "health_check_failed"
+    assert statuses(dw) == {1: "active"}
+
+
+def test_env_is_a_closed_set_and_defaults_to_prod(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("SKYNET_ENV")  # conftest sets dev for the suite
+    base: dict[str, Any] = {
+        "jwt_secret": TEST_SECRET, "mfa_encryption_key": TEST_MFA_KEY,
+        "database_url": "sqlite:///x.db", "redis_url": TEST_REDIS_URL,
+    }  # fmt: skip
+    assert Settings.model_validate(base).env == "prod"
+    with pytest.raises(ValidationError):
+        Settings.model_validate({**base, "env": "staging"})

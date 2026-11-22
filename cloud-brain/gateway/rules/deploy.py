@@ -16,6 +16,7 @@ Audit rows carry seq/kind/status/hash only, never rule content. A missing signin
 import hashlib
 import time
 import uuid
+from collections.abc import Collection
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal, Self
 
@@ -303,13 +304,17 @@ def _audit(
     )  # fmt: skip
 
 
-def _counts(db: Session, dep_id: uuid.UUID) -> tuple[int, int]:
-    """(applied, failed) distinct nodes; each pulled this deployment (an ack needs a pull)."""
+def _counts(db: Session, dep: RuleDeployment) -> tuple[int, int]:
+    """(applied, failed) over TRUSTED acks only: nodes that existed before the deployment was
+    staged (and, as every ack needs a pull, pulled it). Newer sensors may ack, but their acks are
+    only recorded: they never unlock promotion, never dilute the ratio, never block either."""
     n = {
         state: c
         for state, c in db.execute(
             select(DeploymentAck.state, func.count())
-            .where(DeploymentAck.deployment_id == dep_id)
+            .select_from(DeploymentAck)
+            .join(Asset, Asset.id == DeploymentAck.asset_id)
+            .where(DeploymentAck.deployment_id == dep.id, Asset.created_at < dep.created_at)
             .group_by(DeploymentAck.state)
         )
     }
@@ -317,27 +322,14 @@ def _counts(db: Session, dep_id: uuid.UUID) -> tuple[int, int]:
 
 
 def _failure_exceeded(db: Session, dep: RuleDeployment, s: Settings) -> bool:
-    """Auto-rollback trigger: enough distinct failed nodes AND over the ratio of a sample.
-
-    Only failures from assets that existed BEFORE the deployment was staged count (an attacker
-    with a freshly registered sensor key must not be able to drive a rollback); every failed ack
-    still blocks promotion. Each acking node has pulled this deployment (ack needs a pull)."""
-    applied, failed = _counts(db, dep.id)
+    """Auto-rollback trigger: enough distinct failed nodes AND over the ratio of a sample, all
+    counted over trusted acks (a freshly registered sensor key must not drive a rollback)."""
+    applied, failed = _counts(db, dep)
     total = applied + failed
-    trusted = db.scalar(
-        select(func.count())
-        .select_from(DeploymentAck)
-        .join(Asset, Asset.id == DeploymentAck.asset_id)
-        .where(
-            DeploymentAck.deployment_id == dep.id,
-            DeploymentAck.state == "failed",
-            Asset.created_at < dep.created_at,
-        )
-    ) or 0
     return (
-        trusted >= s.rollout_min_failed_nodes
+        failed >= s.rollout_min_failed_nodes
         and total >= s.rollout_min_sample
-        and trusted > s.rollout_failure_ratio * total
+        and failed > s.rollout_failure_ratio * total
     )
 
 
@@ -367,8 +359,12 @@ def _check_actor(scope: TenantScope, p: Principal, deps: list[RuleDeployment]) -
     """Four-eyes for promote / rollback / killswitch release. If every admin of the org is
     excluded nobody can act: a clear 409 (needs another admin), never a silent bypass."""
     people = _people(scope, deps)
-    if p.user_id not in people:
-        return
+    if p.user_id in people:
+        _refuse_actor(scope, people)
+
+
+def _refuse_actor(scope: TenantScope, people: Collection[uuid.UUID | None]) -> None:
+    """403, or a clear 409 when every admin of the org is excluded (nobody could act)."""
     eligible = scope.db.scalars(
         scope.select(User).where(User.role == "admin", User.is_active.is_(True)).limit(500)
     )
@@ -423,7 +419,7 @@ def _pinned_rules(
                 scope.db, request, "deploy.create_rejected", p, resource_type="rule_deployment",
                 meta={"reason": "four_eyes"},
             )  # fmt: skip
-        raise HTTPException(403, "Deployer must not have authored or approved an included rule")
+        _refuse_actor(scope, people)
     return specs
 
 
@@ -464,19 +460,34 @@ def _lkg_specs(
     return specs
 
 
+def _ruleset(d: RuleDeployment) -> list[tuple[str, int, str]]:
+    return sorted((e["rule_id"], e["version"], e["content_sha256"]) for e in d.manifest["rules"])
+
+
 def _rollback(
     scope: TenantScope, request: Request, signer: Signer, target: RuleDeployment,
     user_id: uuid.UUID | None,
 ) -> RuleDeployment:  # fmt: skip
     """New bundle (higher seq, kind rollback) re-signing the last known good rule set, active at
     100% at once. The rolled-back deployment ends rolled_back, whatever stage it was in."""
-    if target.status not in (*IN_FLIGHT, "active"):
+    aborted = target.status == "aborted"
+    if aborted:  # an aborted deployment that served nodes (auto-abort) must still be reversible
+        served = scope.db.scalar(
+            select(DeploymentPull.id).where(DeploymentPull.deployment_id == target.id).limit(1)
+        )
+        if served is None:
+            raise _conflict(scope)
+    elif target.status not in (*IN_FLIGHT, "active"):
         raise _conflict(scope)
     lkg = (
         _get(scope, target.previous_active_id) if target.previous_active_id is not None else None
     )
-    if lkg is None or lkg.kind == "killswitch" or lkg.status not in ("active", "superseded"):
+    # for an aborted one the LKG must still BE the serving set (never roll back past newer ones)
+    ok_status = ("active",) if aborted else ("active", "superseded")
+    if lkg is None or lkg.kind == "killswitch" or lkg.status not in ok_status:
         raise _conflict(scope, "No last known good to roll back to: use the killswitch")
+    if _ruleset(lkg) == _ruleset(target):
+        raise _conflict(scope, "Last known good has the same rule set: nothing to roll back to")
     specs = _lkg_specs(scope, lkg)
     seq = _next_seq(scope)
     bundle = _sign(scope, request, signer, seq, "rollback", specs)
@@ -564,9 +575,9 @@ def promote(
         raise HTTPException(409, "Bundle expires too soon: create a new deployment")
     _lkg_specs(scope, dep, "A rule was withdrawn or changed since signing: abort or roll back")
     if dep.status != "staged":
-        applied, failed = _counts(scope.db, dep.id)
+        applied, failed = _counts(scope.db, dep)
         if failed:
-            raise HTTPException(409, "A node failed to apply this bundle: roll back")
+            raise HTTPException(409, "A trusted node failed to apply this bundle: roll back")
         if applied < s.rollout_min_applied:
             raise HTTPException(409, "Not enough nodes applied this stage yet")
         if _now() - _aware(dep.updated_at) < timedelta(seconds=s.rollout_soak_seconds):
@@ -626,6 +637,8 @@ def reissue(
     bundle (higher seq, fresh expiry). Nothing calls this automatically yet (scheduler deferred)."""
     signer = _signer(request)
     _no_killswitch(scope)
+    if _one(scope, PENDING) is not None:  # a re-issue must not abort someone's rollout
+        raise HTTPException(409, "Another deployment is in progress")
     target = _get(scope, dep_id)
     if target.status != "active":
         raise HTTPException(409, "Only the active deployment can be re-issued")
@@ -633,7 +646,7 @@ def reissue(
     seq = _next_seq(scope)
     bundle = _sign(scope, request, signer, seq, "rollback", specs)
     _retire(scope)  # supersedes the target (serving) and aborts any pending one
-    new = _new(scope, seq, "rollback", "active", 100, bundle, p.user_id, target.id)
+    new = _new(scope, seq, "rollback", "active", 100, bundle, p.user_id, target.previous_active_id)
     _add(scope, new)
     _audit(scope, request, "deploy.reissue", p, new, from_seq=target.seq)  # commits
     return _detail(scope, new.id)
@@ -659,6 +672,8 @@ def _engage_killswitch(
 
 
 _ADMIN = require_role("admin")
+_KS_DOWN_SEEN: dict[uuid.UUID, float] = {}  # in-memory audit dedupe (per process)
+_KS_DOWN_TTL = 60.0
 
 
 def _ks_gate(
@@ -669,7 +684,12 @@ def _ks_gate(
     try:
         d = _limiter(request).hit(f"rl:deploy:ks:{p.user_id}", s.rate_deploy_write_per_minute, 60)
     except RateLimitUnavailable:
-        audit(db, request, "deploy.killswitch_limiter_down", p, resource_type="rule_deployment")
+        now = time.monotonic()
+        if now - _KS_DOWN_SEEN.get(p.user_id, -_KS_DOWN_TTL) >= _KS_DOWN_TTL:  # one row/user/min
+            if len(_KS_DOWN_SEEN) > 1000:
+                _KS_DOWN_SEEN.clear()
+            _KS_DOWN_SEEN[p.user_id] = now
+            audit(db, request, "deploy.killswitch_limiter_down", p, resource_type="rule_deployment")
         return p
     if not d.allowed:
         raise HTTPException(429, "Too many requests", headers={"Retry-After": str(d.retry_after)})
@@ -691,7 +711,8 @@ def release_killswitch(
     request: Request, p: Principal = _W, scope: TenantScope = Depends(get_scope)
 ) -> dict[str, bool]:
     """Lifts the flag only (nodes keep the killswitch bundle until a NEW deployment is active).
-    The releaser must not be whoever triggered it, nor an author/approver of the set it replaced."""
+    Another admin may release at once; the one who triggered it only after the cooldown
+    (`SKYNET_KILLSWITCH_COOLDOWN_HOURS`) as an audited break-glass."""
     if not scope.db.scalar(select(Organization.killswitch).where(Organization.id == scope.org_id)):
         raise _conflict(scope, "Killswitch not engaged")
     ks = scope.db.scalars(
@@ -699,10 +720,10 @@ def release_killswitch(
         .where(RuleDeployment.kind == "killswitch")
         .order_by(RuleDeployment.seq.desc())
     ).first()
-    deps = [ks] if ks else []
-    if ks and ks.previous_active_id:
-        deps.append(_get(scope, ks.previous_active_id))
-    _check_actor(scope, p, deps)
+    glass = ks is not None and ks.created_by == p.user_id
+    cooldown = timedelta(hours=_settings(request).killswitch_cooldown_hours)
+    if ks is not None and glass and _now() - _aware(ks.created_at) < cooldown:
+        raise HTTPException(403, "Only another admin may release before the cooldown has passed")
     res = scope.db.execute(
         update(Organization)
         .where(Organization.id == scope.org_id, Organization.killswitch.is_(True))
@@ -711,8 +732,8 @@ def release_killswitch(
     )
     if _rowcount(res) != 1:
         raise _conflict(scope, "Killswitch not engaged")
-    audit(scope.db, request, "deploy.killswitch_release", p, resource_type="organization",
-          resource_id=scope.org_id)  # fmt: skip
+    action = "deploy.killswitch_release_breakglass" if glass else "deploy.killswitch_release"
+    audit(scope.db, request, action, p, resource_type="organization", resource_id=scope.org_id)
     return {"killswitch": False}
 
 
@@ -845,7 +866,8 @@ def _sys_audit(
 
 def _auto_rollback(request: Request, db: Session, org_id: uuid.UUID, dep_id: uuid.UUID) -> None:
     """After a failed ack in canary/rolling. Below the thresholds the failure only blocks
-    promotion (promote refuses on any failed ack) and is audited. Past them, nodes that already
+    promotion when it comes from a trusted node (promote refuses on any trusted failed ack) and is
+    audited either way. Past them, nodes that already
     run the in-flight seq need something newer: a rollback bundle of the serving set. The auto path
     NEVER mints an empty (killswitch) bundle: if the rollback is impossible (no usable last known
     good, no key) the deployment is aborted (blocks rollout), `deploy.auto_unrecoverable` is
@@ -855,7 +877,7 @@ def _auto_rollback(request: Request, db: Session, org_id: uuid.UUID, dep_id: uui
     if dep.status not in IN_FLIGHT:
         return
     if not _failure_exceeded(db, dep, _settings(request)):
-        _sys_audit(db, org_id, "deploy.ack_failed_blocking", dep)
+        _sys_audit(db, org_id, "deploy.ack_failed", dep)
         return
     action, result = "deploy.auto_rollback", dep
     try:
@@ -921,4 +943,6 @@ def ack(
     db.commit()
     if body.state == "failed" and dep.status in IN_FLIGHT:
         _auto_rollback(request, db, sensor.org_id, dep.id)
+    elif body.state == "failed" and dep.status in SERVING:  # live bundle failing on a node
+        _sys_audit(db, sensor.org_id, "deploy.ack_failed_active", dep, reason=body.reason)
     return AckOut(status="recorded")
