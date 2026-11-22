@@ -9,7 +9,7 @@ import pytest
 from conftest import Env
 
 from guard_post import state as state_mod
-from guard_post.config import KEY_ENV, ConfigError
+from guard_post.config import KEY_ENV, ConfigError, load_config
 from guard_post.state import State, StateError
 
 MakeEnv = Callable[..., Env]
@@ -71,9 +71,9 @@ def test_sensor_key_from_env_and_never_in_error_or_repr(
 @pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits")
 def test_world_readable_sensor_key_file_refused(make_env: MakeEnv, tmp_path: Path) -> None:
     make_env()
-    (tmp_path / "sensor.key").chmod(0o644)
+    (tmp_path / "sensor.key").chmod(0o644)  # make_env would re-chmod: load directly
     with pytest.raises(ConfigError):
-        make_env()
+        load_config(tmp_path / "gp.toml")
 
 
 def test_state_roundtrip_and_fresh_default(tmp_path: Path) -> None:

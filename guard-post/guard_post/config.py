@@ -211,7 +211,7 @@ def load_config(path: Path) -> Config:
         raise _bad("file_mode")
     state_dir = p("state_dir")
     if state_dir.exists():
-        check_path(state_dir, "state_dir", private=True)
+        check_path(state_dir, "state_dir")
     return Config(
         base_url=f"{u.scheme}://{u.netloc}", host=u.hostname, port=port or (443 if secure else 80),
         secure=secure, org_id=org, sensor_key=key, public_keys=keys, state_dir=state_dir,

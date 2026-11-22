@@ -70,7 +70,7 @@ class Agent:
         """Lock, load state and make the rules file match it. StateError: refuse to run."""
         try:
             self._lock = st.acquire_lock(self.cfg.state_dir)
-            check_path(self.cfg.state_dir, "state_dir", private=True)
+            check_path(self.cfg.state_dir, "state_dir")
             if self.cfg.state_path.exists():
                 self.state = st.load(self.cfg.state_path)
             else:

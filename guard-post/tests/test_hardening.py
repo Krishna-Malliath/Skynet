@@ -20,7 +20,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from guard_post import apply as apply_mod
 from guard_post import state as state_mod
 from guard_post.agent import Agent
-from guard_post.config import ConfigError, unsafe_owner_or_mode
+from guard_post.config import ConfigError, check_path, unsafe_owner_or_mode
 from guard_post.fetch import Fetcher, FetchError
 from guard_post.verify import _too_big
 
@@ -105,6 +105,33 @@ def test_retry_after_zero_is_not_a_hot_loop(env: Env) -> None:
 
 
 # ---- M4: permissions
+def test_check_path_with_simulated_posix_stat(tmp_path: Path, monkeypatch: Any) -> None:
+    """check_path on a faked POSIX stat/euid, so Windows runs the same logic Linux does."""
+    f = tmp_path / "x"
+    f.write_text("x")
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(os, "geteuid", lambda: 1000, raising=False)
+
+    def fake(mode: int, uid: int) -> Callable[..., Any]:
+        real = os.stat_result((mode, 0, 0, 1, uid, 0, 0, 0, 0, 0))
+        return lambda self, **kw: real
+
+    for mode, uid, private, bad in [
+        (0o40755, 1000, False, False),  # state_dir 0755 owned by us: fine (created 0700)
+        (0o40775, 1000, False, True),
+        (0o100600, 1000, True, False),
+        (0o100644, 1000, True, True),  # sensor key readable by others
+        (0o100644, 0, False, False),  # root-owned config
+        (0o100644, 4242, False, True),
+    ]:
+        monkeypatch.setattr(Path, "stat", fake(mode, uid))
+        if bad:
+            with pytest.raises(ConfigError):
+                check_path(f, "n", private)
+        else:
+            check_path(f, "n", private)
+
+
 def test_ownership_and_mode_rule() -> None:
     assert not unsafe_owner_or_mode(0o100644, 0, 1000, False)
     assert not unsafe_owner_or_mode(0o100600, 1000, 1000, True)
