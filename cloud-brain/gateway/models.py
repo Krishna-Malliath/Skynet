@@ -15,6 +15,8 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     Uuid,
+    false,
+    text,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -40,6 +42,10 @@ class Organization(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
     # Last allocated rule number (rule_ref SKYNET-<100000+n>); bumped by one atomic UPDATE.
     rule_counter: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    # Last allocated deployment seq (monotonic per org; bumped by one atomic UPDATE) and the
+    # killswitch state: while True no new deployment may be created or promoted.
+    deploy_counter: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    killswitch: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
 
 
 class User(Base):
@@ -344,3 +350,119 @@ class FirewallRuleVersion(Base):
     )
     rejected_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     review_comment: Mapped[str | None] = mapped_column(String(1000))
+
+
+# --- Rule deployment: signed bundles rolled out to a tenant's agents. 'approved' rules only become
+# live through a deployment that reaches status active (or killswitch). Serving = active |
+# killswitch (at most one per org); pending = staged | canary | rolling (at most one per org).
+# Both limits are partial unique indexes AND conditional UPDATEs (gateway/rules/deploy.py).
+
+DEPLOY_STATUSES = (
+    "staged", "canary", "rolling", "active", "superseded", "rolled_back", "aborted", "killswitch",
+)  # fmt: skip
+ACK_REASONS = (
+    "ok", "apachectl_test_failed", "verification_failed", "apply_failed", "health_check_failed",
+    "other",
+)  # fmt: skip
+
+
+def _in(col: str, values: tuple[str, ...]) -> str:
+    return f"{col} IN (" + ",".join(f"'{v}'" for v in values) + ")"
+
+
+class RuleDeployment(Base):
+    __tablename__ = "rule_deployments"
+    __table_args__ = (
+        UniqueConstraint("org_id", "seq", name="uq_rule_deployments_org_id_seq"),
+        CheckConstraint(
+            _in("kind", ("rules", "rollback", "killswitch")), name="ck_rule_deployments_kind"
+        ),
+        CheckConstraint(_in("status", DEPLOY_STATUSES), name="ck_rule_deployments_status"),
+        CheckConstraint(
+            "stage_percent >= 0 AND stage_percent <= 100", name="ck_rule_deployments_percent"
+        ),
+        Index(
+            "ix_rule_deployments_one_serving", "org_id", unique=True,
+            postgresql_where=text("status IN ('active','killswitch')"),
+            sqlite_where=text("status IN ('active','killswitch')"),
+        ),
+        Index(
+            "ix_rule_deployments_one_pending", "org_id", unique=True,
+            postgresql_where=text("status IN ('staged','canary','rolling')"),
+            sqlite_where=text("status IN ('staged','canary','rolling')"),
+        ),
+    )  # fmt: skip
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    org_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("organizations.id", ondelete="CASCADE")
+    )
+    seq: Mapped[int] = mapped_column(Integer)  # per-org, strictly increasing, never reused
+    kind: Mapped[str] = mapped_column(String(12))
+    status: Mapped[str] = mapped_column(String(12))
+    created_by: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="SET NULL")
+    )  # NULL: system (auto-rollback)
+    promoted_by: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="SET NULL")
+    )
+    manifest: Mapped[dict[str, Any]] = mapped_column(JSON)  # exactly what was signed
+    signature: Mapped[str] = mapped_column(String(128))  # base64 Ed25519
+    bundle_sha256: Mapped[str] = mapped_column(String(64))  # of the canonical signed bytes
+    stage_percent: Mapped[int] = mapped_column(Integer, default=0)
+    rule_count: Mapped[int] = mapped_column(Integer, default=0)  # so lists need not load manifest
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))  # of the signed bundle
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    # Last known good: the deployment that was serving when this was staged (rules), or the one a
+    # rollback re-signs (rollback).
+    previous_active_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("rule_deployments.id", ondelete="SET NULL")
+    )
+
+
+class DeploymentAck(Base):
+    """One node's result for one deployment. Reason is a fixed label, never free text."""
+
+    __tablename__ = "deployment_acks"
+    __table_args__ = (
+        UniqueConstraint("deployment_id", "asset_id", name="uq_deployment_acks_deployment_asset"),
+        CheckConstraint(_in("state", ("applied", "failed")), name="ck_deployment_acks_state"),
+        CheckConstraint(_in("reason", ACK_REASONS), name="ck_deployment_acks_reason"),
+        CheckConstraint(
+            "(state = 'applied' AND reason = 'ok') OR (state = 'failed' AND reason <> 'ok')",
+            name="ck_deployment_acks_state_reason",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    deployment_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("rule_deployments.id", ondelete="CASCADE")
+    )
+    asset_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("assets.id", ondelete="CASCADE"))
+    org_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("organizations.id", ondelete="CASCADE")
+    )
+    state: Mapped[str] = mapped_column(String(10))
+    reason: Mapped[str] = mapped_column(String(30))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+
+class DeploymentPull(Base):
+    """A node fetched this deployment's bundle. Only such a node may ack it (counted)."""
+
+    __tablename__ = "deployment_pulls"
+    __table_args__ = (
+        UniqueConstraint("deployment_id", "asset_id", name="uq_deployment_pulls_deployment_asset"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    deployment_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("rule_deployments.id", ondelete="CASCADE")
+    )
+    asset_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("assets.id", ondelete="CASCADE"))
+    org_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("organizations.id", ondelete="CASCADE")
+    )
+    seq: Mapped[int] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)

@@ -63,17 +63,21 @@ from gateway.rules.validate import (
 from gateway.sensor import _parse, _read_capped
 from gateway.settings import Settings
 
+NO_STORE_PREFIXES = ("/rules", "/deployments", "/sensor/deploy")  # incl. rollout API
+
 
 class RulesHeaders:
-    """ASGI middleware: no-store + nosniff on EVERY /rules response (401/403/404/409/422/429 too;
-    a dependency cannot set headers on an error response)."""
+    """ASGI middleware: no-store + nosniff on EVERY /rules, /deployments and /sensor/deploy
+    response (401/403/404/409/422/429 too; a dependency cannot set headers on an error response)."""
 
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         path = scope.get("path", "")
-        if scope["type"] != "http" or not (path == "/rules" or path.startswith("/rules/")):
+        if scope["type"] != "http" or not any(
+            path == pre or path.startswith(pre + "/") for pre in NO_STORE_PREFIXES
+        ):
             await self.app(scope, receive, send)
             return
 
@@ -91,12 +95,16 @@ class RulesHeaders:
 
         try:
             await self.app(scope, receive, wrapped)
-        except Exception:
+        except Exception as exc:
             # Starlette would answer from ServerErrorMiddleware, OUTSIDE this middleware, without
             # the headers. Answer here with a generic body (the traceback goes to the log only).
             if started:
                 raise
-            logging.getLogger("gateway.rules").exception("unhandled error on a /rules route")
+            log = logging.getLogger("gateway.rules")
+            if path.startswith("/rules"):
+                log.exception("unhandled error on a /rules route")
+            else:  # deployment routes: exception TYPE only (messages may hold rule text)
+                log.error("unhandled %s on a deployment route", type(exc).__name__)
             body = b'{"detail":"Internal error"}'
             await wrapped(
                 {

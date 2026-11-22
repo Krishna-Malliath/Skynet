@@ -243,7 +243,9 @@ def test_readyz_503_when_db_down(world: World, tmp_path: Path) -> None:
 
 def test_docs_only_in_dev(world: World) -> None:
     assert world.client.get("/openapi.json").status_code == 200  # env defaults to dev
-    prod = create_app(world.settings.model_copy(update={"env": "prod"}), world.app.state.limiter)
+    key = SecretStr("A" * 43 + "=")  # prod must be able to sign
+    upd = {"env": "prod", "rule_signing_key": key, "rule_signing_key_id": "k"}
+    prod = create_app(world.settings.model_copy(update=upd), world.app.state.limiter)
     c = TestClient(prod)
     assert [c.get(p).status_code for p in ("/docs", "/redoc", "/openapi.json")] == [404] * 3
     assert c.get("/healthz").status_code == 200

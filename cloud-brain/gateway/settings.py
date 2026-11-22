@@ -1,3 +1,5 @@
+import base64
+import binascii
 import ipaddress
 from typing import Annotated, Any, Self
 from urllib.parse import urlsplit
@@ -60,9 +62,26 @@ class Settings(BaseSettings):
     rate_rules_write_per_minute: int = Field(default=60, ge=1, le=6000)
     rate_rules_read_per_minute: int = Field(default=600, ge=1, le=60_000)
     rules_max_body_bytes: int = Field(default=32_768, ge=4096, le=262_144)
+    # Rule deployment. Signing key = base64 of a 32-byte Ed25519 seed (env only). Without it the
+    # app still boots, but deployment endpoints answer 503. Replace with KMS/Vault later.
+    rule_signing_key: SecretStr | None = None
+    rule_signing_key_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9._-]{1,64}$")
+    rule_bundle_ttl_hours: int = Field(default=168, ge=1, le=720)  # bundle lifetime (7 days)
+    rollout_canary_percent: int = Field(default=5, ge=1, le=50)  # stage 1 (canary)
+    rollout_second_percent: int = Field(default=25, ge=2, le=90)  # stage 2 (rolling); then 100
+    # Auto-rollback: failed acks / all acks in a canary or rolling stage above this ratio, once at
+    # least rollout_min_sample acks arrived.
+    rollout_failure_ratio: float = Field(default=0.2, gt=0, le=1, allow_inf_nan=False)
+    rollout_min_sample: int = Field(default=3, ge=1, le=1000)
+    rollout_min_remaining_hours: int = Field(default=24, ge=1, le=720)  # promote needs this left
+    rollout_min_applied: int = Field(default=1, ge=1, le=1000)  # distinct applied acks per stage
+    rollout_soak_seconds: int = Field(default=0, ge=0, le=604_800)  # min time in a stage
+    rollout_min_failed_nodes: int = Field(default=2, ge=1, le=1000)  # auto-rollback floor
+    rate_deploy_write_per_minute: int = Field(default=20, ge=1, le=6000)  # per admin
+    rate_sensor_deploy_per_minute: int = Field(default=12, ge=1, le=600)  # per node: pull + ack
     jwt_ttl_minutes: int = Field(default=15, ge=1, le=60)  # security-architecture doc: 15 min
 
-    @field_validator("nvd_api_key", "abuseipdb_api_key", mode="before")
+    @field_validator("nvd_api_key", "abuseipdb_api_key", "rule_signing_key", mode="before")
     @classmethod
     def _blank_key_is_none(cls, v: Any) -> Any:
         return None if v is None or (isinstance(v, str) and not v.strip()) else v
@@ -92,6 +111,28 @@ class Settings(BaseSettings):
                 raise ValueError(f"trusted_proxies entry trusts every address: {cidr!r}")
         if self.trusted_proxy_hops > 0 and not self.trusted_proxies:
             raise ValueError("trusted_proxy_hops > 0 requires trusted_proxies")
+        return self
+
+    @model_validator(mode="after")
+    def _valid_signing_key(self) -> Self:
+        if self.rule_bundle_ttl_hours <= self.rollout_min_remaining_hours:
+            raise ValueError("rule_bundle_ttl_hours must exceed rollout_min_remaining_hours")
+        if self.rule_signing_key is None:
+            return self
+        try:
+            seed = base64.b64decode(self.rule_signing_key.get_secret_value(), validate=True)
+        except (binascii.Error, ValueError):
+            raise ValueError("rule_signing_key is not valid base64") from None
+        if len(seed) != 32:
+            raise ValueError("rule_signing_key must be a base64 32-byte Ed25519 seed")
+        if self.rule_signing_key_id is None:
+            raise ValueError("rule_signing_key requires rule_signing_key_id")
+        return self
+
+    @model_validator(mode="after")
+    def _stages_ascend(self) -> Self:
+        if self.rollout_canary_percent >= self.rollout_second_percent:
+            raise ValueError("rollout_canary_percent must be < rollout_second_percent")
         return self
 
     @model_validator(mode="after")

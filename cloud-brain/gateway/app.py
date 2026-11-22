@@ -1,3 +1,4 @@
+import base64
 import time
 
 from fastapi import FastAPI, Request
@@ -13,6 +14,9 @@ from gateway.intel.api import router as intel_router
 from gateway.ratelimit import RateLimiter, RateLimitUnavailable
 from gateway.rules.api import RulesHeaders
 from gateway.rules.api import router as rules_router
+from gateway.rules.bundle import Ed25519Signer
+from gateway.rules.deploy import agent as deploy_agent_router
+from gateway.rules.deploy import router as deploy_router
 from gateway.sensor import router as sensor_router
 from gateway.settings import Settings
 
@@ -28,13 +32,25 @@ def create_app(settings: Settings | None = None, limiter: RateLimiter | None = N
     )
     app.state.settings = settings
     app.state.ready_ttl = 2.0  # seconds; tests set 0 to disable the readiness cache
+    app.state.deploy_ok = {}  # integrity-check cache, see gateway/rules/deploy.py
     app.state.ready_cache = None  # (monotonic timestamp, ok)
     # lazy: connects on first use
-    app.state.engine = create_engine(settings.database_url.get_secret_value())
+    app.state.engine = create_engine(
+        settings.database_url.get_secret_value(), hide_parameters=True  # no values in errors
+    )
     app.state.session_factory = sessionmaker(app.state.engine, expire_on_commit=False)
     # Injectable so tests need no real Redis. Lazy connection, like the DB engine.
     app.state.limiter = limiter or RateLimiter.from_url(
         settings.redis_url.get_secret_value(), settings.jwt_secret.get_secret_value().encode()
+    )
+
+    key = settings.rule_signing_key  # None: dev boots, but deployment endpoints answer 503
+    if key is None and not dev:  # a control plane that cannot sign must not start in production
+        raise RuntimeError("SKYNET_RULE_SIGNING_KEY is required outside dev")
+    app.state.signer = (
+        Ed25519Signer(base64.b64decode(key.get_secret_value()), settings.rule_signing_key_id or "")
+        if key is not None
+        else None
     )
 
     @app.exception_handler(RateLimitUnavailable)
@@ -50,13 +66,15 @@ def create_app(settings: Settings | None = None, limiter: RateLimiter | None = N
         detail = [{"loc": list(e["loc"]), "msg": e["msg"], "type": e["type"]} for e in errs]
         return JSONResponse({"detail": detail}, status_code=422)
 
-    app.add_middleware(RulesHeaders)  # no-store + nosniff on every /rules response, errors too
+    app.add_middleware(RulesHeaders)  # no-store + nosniff on /rules, /deployments, /sensor/deploy
     app.include_router(auth_router)
     app.include_router(assets_router)
     app.include_router(sensor_router)
     app.include_router(events_router)
     app.include_router(intel_router)
     app.include_router(rules_router)
+    app.include_router(deploy_router)
+    app.include_router(deploy_agent_router)
 
     @app.get("/healthz")
     def healthz() -> dict[str, str]:
