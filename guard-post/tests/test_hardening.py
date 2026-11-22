@@ -310,3 +310,44 @@ def test_several_keys_need_not_after_and_expired_key_is_unknown(
     assert e.agent.state.applied_seq == 6
     with pytest.raises(ConfigError):
         make_env(trusted_keys={"k1": {"file": "k1.pub", "not_after": "2030-01-01"}})
+
+
+def test_state_dir_hardening_with_simulated_posix(tmp_path: Path, monkeypatch: Any) -> None:
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(os, "geteuid", lambda: 1000, raising=False)
+    chmods: list[tuple[Any, int]] = []
+    monkeypatch.setattr(os, "chmod", lambda p, m: chmods.append((p, m)))
+
+    def fake(mode: int, uid: int) -> Callable[..., Any]:
+        return lambda *a, **k: os.stat_result((mode, 0, 0, 1, uid, 0, 0, 0, 0, 0))
+
+    monkeypatch.setattr(os, "stat", fake(0o40755, 1000))
+    state_mod.secure_dir(tmp_path)  # ours and open to others: tightened
+    assert chmods == [(tmp_path, 0o700)]
+    chmods.clear()
+    monkeypatch.setattr(os, "stat", fake(0o40755, 0))
+    state_mod.secure_dir(tmp_path)  # root's dir: left alone
+    assert chmods == []
+    (tmp_path / "state.json").write_text("{}")
+    for mode, uid, bad in [(0o100600, 1000, False), (0o100664, 1000, True),
+                           (0o100600, 4242, True), (0o120777, 1000, True)]:  # fmt: skip
+        monkeypatch.setattr(os, "lstat", fake(mode, uid))
+        if bad:
+            with pytest.raises(state_mod.StateError, match="state_dir_unsafe"):
+                state_mod.check_files(tmp_path)
+        else:
+            state_mod.check_files(tmp_path)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits")
+def test_real_posix_state_dir_adopted_tightened_and_lock_private(env: Env) -> None:
+    env.cfg.state_dir.mkdir(mode=0o755)
+    env.cfg.state_dir.chmod(0o755)
+    env.agent.start()
+    assert env.cfg.state_dir.stat().st_mode & 0o077 == 0
+    assert (env.cfg.state_dir / "lock").stat().st_mode & 0o077 == 0
+    env.agent.close()
+    (env.cfg.state_dir / "state.json").write_text("{}")
+    (env.cfg.state_dir / "state.json").chmod(0o666)
+    with pytest.raises(state_mod.StateError, match="state_dir_unsafe"):
+        env.new_agent().start()

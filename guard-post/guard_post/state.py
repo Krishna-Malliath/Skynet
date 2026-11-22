@@ -6,6 +6,7 @@ looks at it."""
 
 import contextlib
 import json
+import logging
 import os
 import re
 import sys
@@ -13,6 +14,10 @@ import tempfile
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
+
+from guard_post.config import unsafe_owner_or_mode
+
+log = logging.getLogger("guard_post")
 
 _SHA = re.compile(r"^[0-9a-f]{64}$")
 _TS = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")
@@ -118,11 +123,43 @@ def save(path: Path, new: State, old: State | None = None) -> State:
     return new
 
 
+def secure_dir(d: Path) -> None:
+    """POSIX: a state dir we own with any group/other bit is tightened to 0700 (logged once)."""
+    if sys.platform == "win32":
+        return
+    try:
+        s = os.stat(d)
+        if s.st_uid == os.geteuid() and s.st_mode & 0o077:
+            os.chmod(d, 0o700)
+            log.warning("state_dir permissions tightened to 0700")
+    except OSError:
+        raise StateError("state_dir_unsafe") from None
+
+
+def check_files(d: Path) -> None:
+    """POSIX: existing lock/state/bundle files must belong to root or us, not group/world
+    writable (a symlink fails: lstat shows mode 0777)."""
+    if sys.platform == "win32":
+        return
+    for name in ("lock", "state.json", "bundle.json"):
+        try:
+            s = os.lstat(d / name)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            raise StateError("state_dir_unsafe") from None
+        if unsafe_owner_or_mode(s.st_mode, s.st_uid, os.geteuid(), False):
+            raise StateError("state_dir_unsafe")
+
+
 def acquire_lock(state_dir: Path) -> Any:
     """Exclusive, non-blocking lock on <state_dir>/lock for the life of the process (the OS drops
     it on exit or crash). Returns the open handle; keep it referenced. StateError if held."""
     state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    f = open(state_dir / "lock", "a+b")  # noqa: SIM115 - held for the process lifetime
+    secure_dir(state_dir)
+    check_files(state_dir)
+    fd = os.open(state_dir / "lock", os.O_RDWR | os.O_CREAT, 0o600)
+    f = os.fdopen(fd, "a+b")  # held for the process lifetime
     try:
         if sys.platform == "win32":
             import msvcrt
