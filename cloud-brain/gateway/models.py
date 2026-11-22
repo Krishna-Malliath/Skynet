@@ -34,6 +34,10 @@ class Base(DeclarativeBase):
 
 class Organization(Base):
     __tablename__ = "organizations"
+    __table_args__ = (
+        CheckConstraint("ai_daily_run_limit > 0", name="ck_organizations_ai_run_limit"),
+        CheckConstraint("ai_daily_token_limit >= 0", name="ck_organizations_ai_token_limit"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     name: Mapped[str] = mapped_column(String(255))
@@ -46,6 +50,14 @@ class Organization(Base):
     # killswitch state: while True no new deployment may be created or promoted.
     deploy_counter: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     killswitch: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    # AI rule writer: opt-in (admin only, audited); the daily limits are bounded by Settings caps.
+    ai_rule_writer_enabled: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false()
+    )
+    ai_daily_run_limit: Mapped[int] = mapped_column(Integer, default=5, server_default="5")
+    ai_daily_token_limit: Mapped[int] = mapped_column(
+        Integer, default=50_000, server_default="50000"
+    )
 
 
 class User(Base):
@@ -350,6 +362,89 @@ class FirewallRuleVersion(Base):
     )
     rejected_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     review_comment: Mapped[str | None] = mapped_column(String(1000))
+    # Non-human author marker ('ai:rule-writer'); NULL for a human version (changed_by is set).
+    author_label: Mapped[str | None] = mapped_column(String(40))
+
+
+# --- AI rule writer. A run is metadata only: never the prompt or the response (hashes only). The
+# accepted drafts live in the normal rule tables; ai_rule_provenance links a version to its run.
+
+AI_RUN_STATUSES = ("queued", "running", "succeeded", "failed")
+AI_ERRORS = (
+    "timeout", "provider_error", "provider_rate_limited", "response_too_large", "bad_response",
+    "invalid_output", "abandoned", "disabled_during_run", "internal",
+)  # fmt: skip
+
+
+class AiRuleRun(Base):
+    __tablename__ = "ai_rule_runs"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('queued','running','succeeded','failed')", name="ck_ai_rule_runs_status"
+        ),
+        CheckConstraint(
+            "error IS NULL OR error IN (" + ",".join(f"'{e}'" for e in AI_ERRORS) + ")",
+            name="ck_ai_rule_runs_error",
+        ),
+        Index("ix_ai_rule_runs_org_id_created_at", "org_id", "created_at"),
+        # at most ONE in-flight run per org, enforced by the database (atomic)
+        Index(
+            "ix_ai_rule_runs_one_inflight", "org_id", unique=True,
+            postgresql_where=text("status IN ('queued','running')"),
+            sqlite_where=text("status IN ('queued','running')"),
+        ),
+    )  # fmt: skip
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    org_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("organizations.id", ondelete="CASCADE")
+    )
+    user_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="SET NULL")
+    )
+    status: Mapped[str] = mapped_column(String(12), default="running")
+    scope: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)  # request ids/window only
+    max_candidates: Mapped[int] = mapped_column(Integer)
+    candidates: Mapped[int] = mapped_column(Integer, default=0)
+    accepted: Mapped[int] = mapped_column(Integer, default=0)
+    rejected: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)  # reason label -> count
+    model_id: Mapped[str] = mapped_column(String(64))
+    tokens_in: Mapped[int] = mapped_column(Integer, default=0)
+    tokens_out: Mapped[int] = mapped_column(Integer, default=0)
+    prompt_hash: Mapped[str | None] = mapped_column(String(64))
+    prompt_version: Mapped[str | None] = mapped_column(String(64))
+    error: Mapped[str | None] = mapped_column(String(30))  # fixed label (AI_ERRORS)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class AiRuleProvenance(Base):
+    """Which run, model, prompt and evidence produced an AI-authored rule version."""
+
+    __tablename__ = "ai_rule_provenance"
+    __table_args__ = (
+        UniqueConstraint("rule_id", "version", name="uq_ai_rule_provenance_rule_id_version"),
+        Index("ix_ai_rule_provenance_run_id", "run_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    org_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("organizations.id", ondelete="CASCADE")
+    )
+    rule_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("firewall_rules.id", ondelete="CASCADE")
+    )
+    version: Mapped[int] = mapped_column(Integer)
+    run_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("ai_rule_runs.id", ondelete="CASCADE")
+    )
+    source_event_ids: Mapped[list[str]] = mapped_column(JSON, default=list)
+    indicator_ids: Mapped[list[str]] = mapped_column(JSON, default=list)
+    cve_ids: Mapped[list[str]] = mapped_column(JSON, default=list)
+    model_id: Mapped[str] = mapped_column(String(64))
+    prompt_hash: Mapped[str] = mapped_column(String(64))
+    prompt_version: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
 
 
 # --- Rule deployment: signed bundles rolled out to a tenant's agents. 'approved' rules only become

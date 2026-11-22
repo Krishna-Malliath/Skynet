@@ -40,6 +40,8 @@ from gateway.auth import (
     require_role,
 )
 from gateway.models import (
+    AiRuleProvenance,
+    AiRuleRun,
     Asset,
     AuditLog,
     DeploymentAck,
@@ -333,6 +335,19 @@ def _failure_exceeded(db: Session, dep: RuleDeployment, s: Settings) -> bool:
     )
 
 
+def _ai_starters(scope: TenantScope, rule_ids: Collection[uuid.UUID]) -> set[uuid.UUID | None]:
+    """Whoever started an AI run that wrote a version of these rules is an author of them."""
+    if not rule_ids:
+        return set()
+    return set(
+        scope.db.scalars(
+            select(AiRuleRun.user_id)
+            .join(AiRuleProvenance, AiRuleProvenance.run_id == AiRuleRun.id)
+            .where(AiRuleProvenance.org_id == scope.org_id, AiRuleProvenance.rule_id.in_(rule_ids))
+        )
+    )
+
+
 def _people(scope: TenantScope, deps: list[RuleDeployment]) -> set[uuid.UUID]:
     """Everyone who created these deployments or authored/approved ANY version of their rules."""
     people: set[uuid.UUID | None] = {d.created_by for d in deps}
@@ -351,6 +366,7 @@ def _people(scope: TenantScope, deps: list[RuleDeployment]) -> set[uuid.UUID]:
             )
         ):
             people |= {changed, approved}
+        people |= _ai_starters(scope, ids)
     people.discard(None)
     return {x for x in people if x is not None}
 
@@ -405,6 +421,7 @@ def _pinned_rules(
     }
     people: set[uuid.UUID | None] = {r.created_by_user for r in rules}
     people |= {v.changed_by for v in versions.values()}  # authors of ANY version
+    people |= _ai_starters(scope, ids)
     specs: list[RuleSpec] = []
     for r in rules:
         v = versions.get((r.id, r.current_version))

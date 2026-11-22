@@ -1,4 +1,5 @@
 import base64
+import threading
 import time
 
 from fastapi import FastAPI, Request
@@ -7,6 +8,9 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 
+from gateway.ai.api import orgs_router as ai_orgs_router
+from gateway.ai.api import router as ai_router
+from gateway.ai.provider import build_provider
 from gateway.assets import router as assets_router
 from gateway.auth import router as auth_router
 from gateway.events import router as events_router
@@ -53,6 +57,12 @@ def create_app(settings: Settings | None = None, limiter: RateLimiter | None = N
         else None
     )
 
+    # None without SKYNET_ANTHROPIC_API_KEY: the AI endpoints answer 503, the app still boots.
+    # Tests assign a fake provider here.
+    app.state.llm_provider = build_provider(settings)
+    # process-wide cap on simultaneous model calls (each holds a worker thread for up to a minute)
+    app.state.ai_slots = threading.BoundedSemaphore(settings.ai_max_concurrent_runs)
+
     @app.exception_handler(RateLimitUnavailable)
     async def _limiter_down(_: Request, __: Exception) -> JSONResponse:
         # Fail closed, generic body, no audit row (the DB path is not touched).
@@ -75,6 +85,8 @@ def create_app(settings: Settings | None = None, limiter: RateLimiter | None = N
     app.include_router(rules_router)
     app.include_router(deploy_router)
     app.include_router(deploy_agent_router)
+    app.include_router(ai_router)
+    app.include_router(ai_orgs_router)
 
     @app.get("/healthz")
     def healthz() -> dict[str, str]:

@@ -81,8 +81,36 @@ class Settings(BaseSettings):
     rate_deploy_write_per_minute: int = Field(default=20, ge=1, le=6000)  # per admin
     rate_sensor_deploy_per_minute: int = Field(default=12, ge=1, le=600)  # per node: pull + ack
     jwt_ttl_minutes: int = Field(default=15, ge=1, le=60)  # security-architecture doc: 15 min
+    # AI rule writer (gateway/ai). The key comes from env only; without it the feature answers 503
+    # and the app still boots. Orgs opt in themselves (organizations.ai_rule_writer_enabled).
+    anthropic_api_key: SecretStr | None = None
+    ai_model: str = Field(default="claude-sonnet-5-5", pattern=r"^[A-Za-z0-9._-]{1,64}$")
+    ai_max_candidates: int = Field(default=5, ge=1, le=20)  # hard cap per run
+    ai_max_rule_bytes: int = Field(default=1024, ge=64, le=4096)  # tighter than MAX_CONTENT
+    ai_min_literal_chars: int = Field(default=8, ge=4, le=64)  # specificity floor of a match
+    ai_max_events: int = Field(default=40, ge=1, le=200)  # events put in the prompt
+    ai_max_window_days: int = Field(default=7, ge=1, le=90)  # events window of one run
+    ai_max_input_chars: int = Field(default=24_000, ge=1000, le=200_000)  # prompt hard cap
+    ai_max_output_tokens: int = Field(default=1500, ge=100, le=4096)
+    ai_http_timeout_seconds: int = Field(default=30, ge=1, le=120)  # connect/read
+    ai_run_deadline_seconds: int = Field(default=60, ge=5, le=300)  # wall clock of the call
+    ai_max_response_bytes: int = Field(default=262_144, ge=1024, le=2_097_152)
+    ai_max_concurrent_runs: int = Field(default=4, ge=1, le=64)  # process-wide model calls
+    ai_rate_user_per_hour: int = Field(default=10, ge=1, le=1000)
+    ai_rate_org_per_hour: int = Field(default=30, ge=1, le=10_000)
+    rate_ai_read_per_minute: int = Field(default=120, ge=1, le=60_000)
+    ai_daily_runs_cap: int = Field(default=50, ge=1, le=10_000)  # ceiling an admin may set
+    ai_daily_tokens_cap: int = Field(default=500_000, ge=1000, le=50_000_000)
+    # URL path prefixes (env: comma-separated) an AI rule may never mention.
+    ai_protected_paths: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: [
+            "/healthz", "/health", "/robots.txt", "/favicon.ico", "/.well-known",
+        ]
+    )
 
-    @field_validator("nvd_api_key", "abuseipdb_api_key", "rule_signing_key", mode="before")
+    @field_validator(
+        "nvd_api_key", "abuseipdb_api_key", "rule_signing_key", "anthropic_api_key", mode="before"
+    )
     @classmethod
     def _blank_key_is_none(cls, v: Any) -> Any:
         return None if v is None or (isinstance(v, str) and not v.strip()) else v
@@ -93,6 +121,13 @@ class Settings(BaseSettings):
         if isinstance(v, str):
             v = v.split(",")
         return [p.strip().lower().rstrip(".") for p in v if p.strip()] if isinstance(v, list) else v
+
+    @field_validator("ai_protected_paths", mode="before")
+    @classmethod
+    def _split_paths(cls, v: Any) -> Any:
+        if isinstance(v, str):
+            v = v.split(",")
+        return [p.strip().lower() for p in v if p.strip()] if isinstance(v, list) else v
 
     @field_validator("trusted_proxies", mode="before")
     @classmethod

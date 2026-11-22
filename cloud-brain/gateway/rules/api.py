@@ -19,6 +19,7 @@ import logging
 import re
 import uuid
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal, TypeVar
 
@@ -43,6 +44,8 @@ from gateway.auth import (
 from gateway.events import _decode, _utc
 from gateway.intel.normalize import CVE_RE, Clean, Severity
 from gateway.models import (
+    AiRuleProvenance,
+    AiRuleRun,
     FirewallRule,
     FirewallRuleVersion,
     Organization,
@@ -63,7 +66,8 @@ from gateway.rules.validate import (
 from gateway.sensor import _parse, _read_capped
 from gateway.settings import Settings
 
-NO_STORE_PREFIXES = ("/rules", "/deployments", "/sensor/deploy")  # incl. rollout API
+NO_STORE_PREFIXES = ("/rules", "/deployments", "/sensor/deploy", "/ai", "/orgs")  # +rollout API
+AI_AUTHOR = "ai:rule-writer"  # author marker of a non-human version (changed_by stays NULL)
 
 
 class RulesHeaders:
@@ -281,6 +285,7 @@ class VersionOut(BaseModel):
     content: str  # UNTRUSTED text: clients must escape it
     content_sha256: str
     changed_by: uuid.UUID | None
+    author_label: str | None  # 'ai:rule-writer' for a version no human wrote
     change_reason: str | None
     created_at: datetime
     approved_by: uuid.UUID | None
@@ -302,9 +307,9 @@ class RulePage(BaseModel):
 def _vout(v: FirewallRuleVersion) -> VersionOut:
     return VersionOut(
         version=v.version, content=v.rule_content, content_sha256=v.content_sha256,
-        changed_by=v.changed_by, change_reason=v.change_reason, created_at=v.created_at,
-        approved_by=v.approved_by, approved_at=v.approved_at, rejected_by=v.rejected_by,
-        rejected_at=v.rejected_at, review_comment=v.review_comment,
+        changed_by=v.changed_by, author_label=v.author_label, change_reason=v.change_reason,
+        created_at=v.created_at, approved_by=v.approved_by, approved_at=v.approved_at,
+        rejected_by=v.rejected_by, rejected_at=v.rejected_at, review_comment=v.review_comment,
     )  # fmt: skip
 
 
@@ -372,11 +377,14 @@ def _audit(
     rule: FirewallRule,
     version: int,
     sha: str,
+    extra: dict[str, Any] | None = None,
 ) -> None:
     # Metadata only: never rule content, comments or request bodies.
     audit(
         scope.db, request, action, p, resource_type="firewall_rule", resource_id=rule.id,
-        meta={"rule_ref": rule.rule_ref, "version": version, "content_sha256": sha},
+        meta={
+            "rule_ref": rule.rule_ref, "version": version, "content_sha256": sha, **(extra or {})
+        },
     )  # fmt: skip
 
 
@@ -470,6 +478,20 @@ _approve_body = _json(ApproveIn, _write_rule("approve", "admin"))
 _reject_body = _json(RejectIn, _write_rule("reject", "admin"))
 
 
+@dataclass(frozen=True)
+class AiOrigin:
+    """Provenance of a rule the AI rule writer proposed (gateway/ai). Its presence is the ONLY
+    thing that differs from a human create: the result is still a validated v1 'draft'."""
+
+    run_id: uuid.UUID
+    event_ids: list[str]
+    indicator_ids: list[str]
+    cve_ids: list[str]
+    model_id: str
+    prompt_hash: str
+    prompt_version: str
+
+
 @router.post("", response_model=RuleDetail, status_code=201)
 def create_rule(
     request: Request,
@@ -478,6 +500,19 @@ def create_rule(
 ) -> RuleDetail:
     """Validates, then stores v1 as 'draft'. Write `id:@@ID@@` and the server fills in the id."""
     p, body = pb
+    return _detail(scope, create_draft(scope, request, p, body))
+
+
+def create_draft(
+    scope: TenantScope,
+    request: Request,
+    p: Principal,
+    body: RuleCreate,
+    ai: AiOrigin | None = None,
+) -> uuid.UUID:
+    """The one create path (human and AI). `p` is the human acting; with `ai` the version is
+    authored by the non-human marker instead (changed_by/created_by_user NULL) and a provenance
+    row is stored in the same transaction. Raises HTTPException (422 invalid, 409 limit)."""
     if body.source_ioc_id and scope.db.get(ThreatIndicator, body.source_ioc_id) is None:
         raise HTTPException(422, "Unknown source_ioc_id")
     # Validate BEFORE the org counter row is locked. An explicit id is checked against the ref it
@@ -499,19 +534,32 @@ def create_rule(
     rule = FirewallRule(
         org_id=scope.org_id, rule_ref=ref, name=body.name, description=body.description,
         rule_type=body.rule_type, attack_category=body.attack_category, severity=body.severity,
-        status="draft", current_version=1, is_ai_generated=False, source_cve=body.source_cve,
-        source_ioc_id=body.source_ioc_id, created_by_user=p.user_id,
+        status="draft", current_version=1, is_ai_generated=ai is not None,
+        source_cve=body.source_cve, source_ioc_id=body.source_ioc_id,
+        created_by_user=None if ai else p.user_id,
     )  # fmt: skip
     scope.db.add(rule)
     scope.db.flush()  # parent first: SQLite enforces the FK
     scope.db.add(
         FirewallRuleVersion(
             rule_id=rule.id, version=1, rule_content=content, content_sha256=sha,
-            changed_by=p.user_id, change_reason=body.change_reason,
+            changed_by=None if ai else p.user_id, author_label=AI_AUTHOR if ai else None,
+            change_reason=body.change_reason,
         )  # fmt: skip
     )
-    _audit(scope, request, "rule.create", p, rule, 1, sha)  # commits
-    return _detail(scope, rule.id)
+    if ai is None:
+        _audit(scope, request, "rule.create", p, rule, 1, sha)  # commits
+        return rule.id
+    scope.db.add(
+        AiRuleProvenance(
+            org_id=scope.org_id, rule_id=rule.id, version=1, run_id=ai.run_id,
+            source_event_ids=ai.event_ids, indicator_ids=ai.indicator_ids, cve_ids=ai.cve_ids,
+            model_id=ai.model_id, prompt_hash=ai.prompt_hash, prompt_version=ai.prompt_version,
+        )  # fmt: skip
+    )
+    extra = {"run_id": str(ai.run_id), "author": AI_AUTHOR}  # p = the human who started the run
+    _audit(scope, request, "rule.create_ai", p, rule, 1, sha, extra)  # commits
+    return rule.id
 
 
 @router.get("", response_model=RulePage, dependencies=_READ)
@@ -715,7 +763,7 @@ def approve_rule(
     if why:
         _rejected(scope, request, p, rule, ver.version, why)
         raise HTTPException(409, "Not pending approval, or version/hash is not the current one")
-    if ver.changed_by is None:  # four-eyes cannot be evaluated
+    if ver.changed_by is None and ver.author_label is None:  # four-eyes cannot be evaluated
         _rejected(scope, request, p, rule, ver.version, "author_unknown")
         raise HTTPException(409, "Author unknown: edit the rule again and resubmit")
     # four-eyes: nobody who created the rule or authored ANY of its versions may approve
@@ -725,6 +773,14 @@ def approve_rule(
         )
     )
     authors.add(rule.created_by_user)
+    # whoever started an AI run that wrote a version is its author too (the AI itself never acts)
+    authors |= set(
+        scope.db.scalars(
+            select(AiRuleRun.user_id)
+            .join(AiRuleProvenance, AiRuleProvenance.run_id == AiRuleRun.id)
+            .where(AiRuleProvenance.rule_id == rule.id)
+        )
+    )
     if p.user_id in authors:
         _rejected(scope, request, p, rule, ver.version, "four_eyes")
         raise HTTPException(403, "Approver must not have authored any version of this rule")
