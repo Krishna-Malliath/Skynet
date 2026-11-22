@@ -477,6 +477,20 @@ def _rollback(
         )
         if served is None:
             raise _conflict(scope)
+        if _one(scope, PENDING) is not None:  # _retire would abort someone else's rollout
+            raise _conflict(scope, "Another deployment is in progress")
+        newer = scope.db.scalar(  # never roll back past a newer deployment that served nodes
+            scope.select(RuleDeployment)
+            .where(
+                RuleDeployment.seq > target.seq,
+                RuleDeployment.status.in_(SERVING)
+                | RuleDeployment.id.in_(select(DeploymentPull.deployment_id)),
+            )
+            .limit(1)
+            .with_only_columns(RuleDeployment.id)
+        )
+        if newer is not None:
+            raise _conflict(scope, "A newer deployment served nodes: roll that one back instead")
     elif target.status not in (*IN_FLIGHT, "active"):
         raise _conflict(scope)
     lkg = (

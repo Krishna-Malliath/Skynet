@@ -952,3 +952,30 @@ def test_env_is_a_closed_set_and_defaults_to_prod(monkeypatch: pytest.MonkeyPatc
     assert Settings.model_validate(base).env == "prod"
     with pytest.raises(ValidationError):
         Settings.model_validate({**base, "env": "staging"})
+
+
+def test_aborted_rollback_needs_no_pending_and_the_newest_served(dw: World) -> None:
+    a, b, c = approved(dw), approved(dw), approved(dw)
+    go_live(dw, [a])
+    key = dw.app.state.signer
+
+    def fail_one(dep: dict[str, Any]) -> None:
+        h1, h2 = served(dw, dep), served(dw, dep)
+        dw.app.state.signer = None  # auto-rollback cannot sign: aborts
+        ack(dw, h1, dep["seq"], "failed", "apply_failed")
+        ack(dw, h2, dep["seq"], "failed", "apply_failed")
+        dw.app.state.signer = key
+
+    second = promote(dw, stage(dw, [a, b])).json()
+    fail_one(second)
+    assert get_dep(dw, second)["status"] == "aborted"
+    pending = stage(dw, [a, c])  # somebody else's rollout is now pending
+    r = call(dw, ADMIN, "POST", f"/deployments/{second['id']}/rollback")
+    assert r.status_code == 409 and "in progress" in r.json()["detail"]
+    assert get_dep(dw, pending)["status"] == "staged"  # untouched
+    assert call(dw, ADMIN, "POST", f"/deployments/{pending['id']}/abort").status_code == 200
+    third = promote(dw, stage(dw, [a, c])).json()  # a newer deployment that served nodes
+    fail_one(third)
+    old = call(dw, ADMIN, "POST", f"/deployments/{second['id']}/rollback")
+    assert old.status_code == 409 and "newer" in old.json()["detail"]
+    assert call(dw, ADMIN, "POST", f"/deployments/{third['id']}/rollback").status_code == 201
