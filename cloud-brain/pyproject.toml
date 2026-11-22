@@ -4,7 +4,7 @@ version = "0.0.1"
 requires-python = ">=3.11"
 dependencies = [
     "fastapi", "uvicorn", "pydantic-settings",
-    "sqlalchemy>=2.0", "alembic", "argon2-cffi", "pyjwt",
+    "sqlalchemy>=2.1.9", "alembic", "argon2-cffi", "pyjwt",
     "pyotp", "cryptography", "redis", "psycopg[binary]", "httpx",
 ]
 
