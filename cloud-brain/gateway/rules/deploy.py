@@ -39,6 +39,7 @@ from gateway.auth import (
     require_role,
 )
 from gateway.models import (
+    Asset,
     AuditLog,
     DeploymentAck,
     DeploymentPull,
@@ -315,14 +316,28 @@ def _counts(db: Session, dep_id: uuid.UUID) -> tuple[int, int]:
     return n.get("applied", 0), n.get("failed", 0)
 
 
-def _failure_exceeded(db: Session, dep_id: uuid.UUID, s: Settings) -> bool:
-    """Auto-rollback trigger: enough distinct failed nodes AND over the ratio of a sample."""
-    applied, failed = _counts(db, dep_id)
+def _failure_exceeded(db: Session, dep: RuleDeployment, s: Settings) -> bool:
+    """Auto-rollback trigger: enough distinct failed nodes AND over the ratio of a sample.
+
+    Only failures from assets that existed BEFORE the deployment was staged count (an attacker
+    with a freshly registered sensor key must not be able to drive a rollback); every failed ack
+    still blocks promotion. Each acking node has pulled this deployment (ack needs a pull)."""
+    applied, failed = _counts(db, dep.id)
     total = applied + failed
+    trusted = db.scalar(
+        select(func.count())
+        .select_from(DeploymentAck)
+        .join(Asset, Asset.id == DeploymentAck.asset_id)
+        .where(
+            DeploymentAck.deployment_id == dep.id,
+            DeploymentAck.state == "failed",
+            Asset.created_at < dep.created_at,
+        )
+    ) or 0
     return (
-        failed >= s.rollout_min_failed_nodes
+        trusted >= s.rollout_min_failed_nodes
         and total >= s.rollout_min_sample
-        and failed > s.rollout_failure_ratio * total
+        and trusted > s.rollout_failure_ratio * total
     )
 
 
@@ -831,14 +846,15 @@ def _sys_audit(
 def _auto_rollback(request: Request, db: Session, org_id: uuid.UUID, dep_id: uuid.UUID) -> None:
     """After a failed ack in canary/rolling. Below the thresholds the failure only blocks
     promotion (promote refuses on any failed ack) and is audited. Past them, nodes that already
-    run the in-flight seq MUST get something newer, in this order: a rollback bundle of the serving
-    set; else (no usable one) an empty killswitch-kind bundle; if signing is impossible the
-    deployment is aborted (blocks rollout) and an audit row says nodes may stay on its seq."""
+    run the in-flight seq need something newer: a rollback bundle of the serving set. The auto path
+    NEVER mints an empty (killswitch) bundle: if the rollback is impossible (no usable last known
+    good, no key) the deployment is aborted (blocks rollout), `deploy.auto_unrecoverable` is
+    audited and an ADMIN decides (rollback, new deployment or killswitch)."""
     scope = TenantScope(db, org_id)
     dep = _get(scope, dep_id)
     if dep.status not in IN_FLIGHT:
         return
-    if not _failure_exceeded(db, dep.id, _settings(request)):
+    if not _failure_exceeded(db, dep, _settings(request)):
         _sys_audit(db, org_id, "deploy.ack_failed_blocking", dep)
         return
     action, result = "deploy.auto_rollback", dep
@@ -846,15 +862,10 @@ def _auto_rollback(request: Request, db: Session, org_id: uuid.UUID, dep_id: uui
         result = _rollback(scope, request, _signer(request), dep, None)
     except HTTPException:  # no key, no usable last known good, or a lost race
         db.rollback()
-        try:
-            result = _engage_killswitch(scope, request, _signer(request), None)
-            action = "deploy.auto_killswitch"
-        except HTTPException:
+        if not _cas(scope, dep, IN_FLIGHT, "aborted"):
             db.rollback()
-            if not _cas(scope, dep, IN_FLIGHT, "aborted"):
-                db.rollback()
-                return
-            action = "deploy.auto_unrecoverable"
+            return
+        action = "deploy.auto_unrecoverable"
     _sys_audit(db, org_id, action, dep, new_seq=result.seq, bundle_sha256=result.bundle_sha256)
 
 

@@ -29,6 +29,7 @@ from test_rules_api import (
 
 from gateway.auth import TenantScope
 from gateway.models import (
+    Asset,
     AuditLog,
     DeploymentAck,
     DeploymentPull,
@@ -144,10 +145,22 @@ def get_dep(w: World, dep: dict[str, Any]) -> dict[str, Any]:
     return body
 
 
-def node(w: World, email: str = ADMIN, name: str = "n") -> tuple[uuid.UUID, dict[str, str]]:
+def node(
+    w: World, email: str = ADMIN, name: str = "n", old: bool = True
+) -> tuple[uuid.UUID, dict[str, str]]:
+    """A sensor; `old` backdates it so it predates any deployment staged later."""
     r = call(w, email, "POST", "/assets", {"name": name, "asset_type": "website"})
     assert r.status_code == 201, r.text
-    return uuid.UUID(r.json()["id"]), {"X-SKYNET-Sensor-Key": r.json()["sensor_key"]}
+    nid = uuid.UUID(r.json()["id"])
+    if old:
+        with w.db() as db:
+            db.execute(
+                update(Asset)
+                .where(Asset.id == nid)
+                .values(created_at=datetime(2020, 1, 1, tzinfo=UTC))
+            )
+            db.commit()
+    return nid, {"X-SKYNET-Sensor-Key": r.json()["sensor_key"]}
 
 
 def served(w: World, dep: dict[str, Any], inside: bool = True) -> dict[str, str]:
@@ -480,16 +493,36 @@ def test_failures_below_ratio_do_not_roll_back(dw: World) -> None:
     assert len(blocked) == 1 and blocked[0].org_id == org_id(dw)
 
 
-def test_no_last_known_good_falls_back_to_an_empty_killswitch_bundle(dw: World) -> None:
+def test_auto_path_never_mints_an_empty_killswitch_bundle(dw: World) -> None:
     only = promote(dw, stage(dw, [approved(dw)])).json()
     h1, h2 = served(dw, only), served(dw, only)
     assert ack(dw, h1, 1, "failed", "other").status_code == 200
     assert ack(dw, h2, 1, "failed", "other").status_code == 200
-    assert statuses(dw) == {1: "aborted", 2: "killswitch"}  # nodes on seq 1 get seq 2 > 1
-    j = agent_verify(dw, pull(dw, h1), min_seq=1)
-    assert j["bundle"]["kind"] == "killswitch" and j["bundle"]["rules"] == []
-    assert "deploy.auto_killswitch" in {x.action for x in dw.db().scalars(select(AuditLog))}
+    assert statuses(dw) == {1: "aborted"}  # no killswitch deployment: an admin decides
+    acts = {x.action for x in dw.db().scalars(select(AuditLog))}
+    assert "deploy.auto_unrecoverable" in acts and "deploy.auto_killswitch" not in acts
+    with dw.db() as db:
+        q = select(Organization.killswitch).where(Organization.id == org_id(dw))
+        assert not db.scalars(q).one()
     assert promote(dw, only).status_code == 409
+
+
+def test_failed_acks_of_new_sensors_only_block_promotion(dw: World) -> None:
+    a, b = approved(dw), approved(dw)
+    go_live(dw, [a])
+    second = promote(dw, stage(dw, [a, b])).json()
+    fresh: list[dict[str, str]] = []
+    while len(fresh) < 3:  # registered AFTER the deployment was staged
+        nid, h = node(dw, old=False)
+        if in_cohort(uuid.UUID(second["id"]), nid, second["stage_percent"]):
+            assert pull(dw, h).json()["status"] == "bundle"
+            fresh.append(h)
+    for h in fresh:
+        assert ack(dw, h, 2, "failed", "apply_failed").status_code == 200
+    assert get_dep(dw, second)["status"] == "canary" and get_dep(dw, second)["failed"] == 3
+    assert statuses(dw) == {1: "active", 2: "canary"}
+    assert promote(dw, second).status_code == 409  # still blocks promotion
+    assert "deploy.auto_rollback" not in {x.action for x in dw.db().scalars(select(AuditLog))}
 
 
 def test_unrecoverable_auto_rollback_is_audited_and_blocks_rollout(dw: World) -> None:
