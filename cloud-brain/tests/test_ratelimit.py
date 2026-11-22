@@ -13,7 +13,16 @@ from gateway.models import AuditLog
 from gateway.ratelimit import client_ip, source_bucket
 from gateway.settings import Settings
 
-from conftest import PEER, TEST_MFA_KEY, TEST_PASSWORD, TEST_SECRET, World, bearer, login
+from conftest import (
+    FROZEN_NOW,
+    PEER,
+    TEST_MFA_KEY,
+    TEST_PASSWORD,
+    TEST_SECRET,
+    World,
+    bearer,
+    login,
+)
 
 EMAIL = "admin@a.test"
 GENERIC_429 = {"detail": "Too many requests"}
@@ -60,7 +69,7 @@ def _enroll(w: World) -> str:
     h = bearer(login(w, EMAIL))
     r = w.client.post("/auth/mfa/setup", json={"password": TEST_PASSWORD}, headers=h)
     secret = parse_qs(urlparse(r.json()["provisioning_uri"]).query)["secret"][0]
-    code = pyotp.TOTP(secret).now()
+    code = pyotp.TOTP(secret).at(FROZEN_NOW)
     assert w.client.post("/auth/mfa/verify", json={"code": code}, headers=h).status_code == 200
     return str(secret)
 
@@ -501,14 +510,14 @@ def test_mfa_verify_409_does_not_consume_login_mfa_slots(rl_world: World) -> Non
     h = bearer(login(w, EMAIL))  # before enrolling: a login afterwards is an MFA challenge
     r = w.client.post("/auth/mfa/setup", json={"password": TEST_PASSWORD}, headers=h)
     secret = parse_qs(urlparse(r.json()["provisioning_uri"]).query)["secret"][0]
-    code = pyotp.TOTP(secret).now()
+    code = pyotp.TOTP(secret).at(FROZEN_NOW)
     assert w.client.post("/auth/mfa/verify", json={"code": code}, headers=h).status_code == 200
     for _ in range(5):  # MFA already enabled: 409 must not reserve the shared per-user slot
         r = w.client.post("/auth/mfa/verify", json={"code": "000000"}, headers=h)
         assert r.status_code == 409
     ch = _login(w, EMAIL).json()["mfa_token"]
     # Next step's code: this step's code was already consumed by /auth/mfa/verify (replay guard).
-    nxt = pyotp.TOTP(secret).at(int(time.time()) + 30)
+    nxt = pyotp.TOTP(secret).at(FROZEN_NOW + 30)
     r = w.client.post("/auth/login/mfa", json={"mfa_token": ch, "code": nxt})
     assert r.status_code == 200
 

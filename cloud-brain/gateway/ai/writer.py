@@ -136,6 +136,8 @@ def _literals(op: str, arg: str, s: Settings) -> list[str] | None:
             _runs(tree, runs)
         except _AST_ERRORS:
             return None
+        if sum(len(r) for r in runs) < s.ai_min_literal_chars:
+            return None  # `[a-z]+`, `a|b|c`, `\w+\d+`: nothing concrete to ground
         return [r for r in runs if len(r) >= 3]
     words = arg.split(" ") if op == "pm" else [arg]
     return words if all(len(w) >= s.ai_min_literal_chars for w in words) else None
@@ -213,6 +215,13 @@ def _weak(c: Cand, s: Settings, prompt: Prompt) -> str | None:
             return "matches_legit_traffic"
         if low not in corpus and unquote_plus(low) not in corpus:
             return "ungrounded"
+    # the rule itself must FIRE on the cited payloads and must NOT fire on real traffic. Strings
+    # are short (capped payload / path / UA / host) and the validator bounds the regex structure.
+    cited = [prompt.payload[e] for e in c.evidence if e in prompt.payload]
+    if not any(_matches(op, arg, ln[:1000]) for t in cited for ln in t.split("\n")):
+        return "ungrounded"
+    if any(_matches(op, arg, w[:1000]) for w in sorted(prompt.whole)[:1000]):
+        return "matches_legit_traffic"
     return None
 
 

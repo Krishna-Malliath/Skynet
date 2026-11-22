@@ -1,4 +1,6 @@
 import os
+import time
+import types
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
@@ -28,6 +30,9 @@ os.environ.setdefault("SKYNET_ENV", "dev")  # the default is prod; tests opt in 
 os.environ.setdefault("SKYNET_JWT_SECRET", TEST_SECRET)
 os.environ.setdefault("SKYNET_MFA_ENCRYPTION_KEY", TEST_MFA_KEY)
 PEER = "192.0.2.10"
+# One fixed TOTP clock for every test: codes are built from FROZEN_NOW and the app verifies
+# against the same instant, so a 30 s step boundary can never fall between the two.
+FROZEN_NOW = (int(time.time()) // 30) * 30 + 10  # 10 s into a step: +-1 step is always safe
 TEST_REDIS_URL = "redis://:synthetic-redis-pass@localhost:6379/0"  # fake; never connected
 os.environ.setdefault("SKYNET_REDIS_URL", TEST_REDIS_URL)
 os.environ.setdefault("SKYNET_DATABASE_URL", "sqlite:///./unused-test.db")  # lazy, never opened
@@ -57,6 +62,14 @@ def db_url(tmp_path: Path) -> Iterator[str]:
             c.execute(text("SET lock_timeout = '15s'"))  # an unclosed test session must fail loudly
             c.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
         admin.dispose()
+
+
+@pytest.fixture(autouse=True)
+def frozen_totp_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    import gateway.security
+
+    clock = types.SimpleNamespace(time=lambda: float(FROZEN_NOW))
+    monkeypatch.setattr(gateway.security, "time", clock)  # only verify_totp reads it
 
 
 class World:

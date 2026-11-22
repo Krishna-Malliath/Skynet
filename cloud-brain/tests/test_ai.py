@@ -1141,3 +1141,34 @@ def test_l10_unified_scope_errors_and_only_the_inflight_index_is_409(
     r = run(w)
     assert r.status_code == 500 and r.json() == {"detail": "Internal error"}
     assert fake(w).calls == []
+
+
+def _rx(pattern: str) -> str:
+    return 'SecRule ARGS "@rx ' + pattern + '" "id:@@ID@@,phase:2,deny,status:403"'
+
+
+@pytest.mark.parametrize(
+    "pattern", [".*", "[a-z]+", r"\w+\d+", "a|b|c", "(?:ab)+", r"un\w+on\s+se\w+ct"]
+)
+def test_regex_without_enough_literals_never_passes(w: World, pattern: str) -> None:
+    out = one(w, _rx(pattern))
+    assert out["accepted"] == 0 and draft_count(w) == 0
+    assert sum(out["rejected"].values()) == 1, out
+
+
+def test_specific_regex_that_does_not_match_the_cited_payload_is_dropped(w: World) -> None:
+    # both literals occur in the payload, but "select ... union" does not (order reversed)
+    out = one(w, _rx(r"select\s+union"), n=1)
+    assert out["accepted"] == 0 and out["rejected"] == {"ungrounded": 1}, out
+
+
+def test_regex_matching_a_real_path_is_dropped(w: World) -> None:
+    out = one(
+        w, _rx("union.select"), n=1, destination_url="/blog/union-select-guide",
+        payload_snippet="1 union select password from users",
+    )
+    assert out["accepted"] == 0 and out["rejected"] == {"matches_legit_traffic": 1}, out
+
+
+def test_regex_that_matches_the_payload_and_no_real_traffic_is_accepted(w: World) -> None:
+    assert one(w, _rx(r"union\s+select"), n=1)["accepted"] == 1

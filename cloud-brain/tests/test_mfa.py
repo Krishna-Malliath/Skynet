@@ -1,4 +1,3 @@
-import time
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import parse_qs, urlparse
@@ -14,14 +13,14 @@ from gateway.models import AuditLog, User
 from gateway.security import create_mfa_token, create_token, decrypt_secret
 from gateway.settings import Settings
 
-from conftest import TEST_MFA_KEY, TEST_PASSWORD, TEST_SECRET, World, bearer, login
+from conftest import FROZEN_NOW, TEST_MFA_KEY, TEST_PASSWORD, TEST_SECRET, World, bearer, login
 
 EMAIL = "admin@a.test"
 PW = {"password": TEST_PASSWORD}
 
 
 def _code(secret: str, steps_ahead: int = 0) -> str:
-    return pyotp.TOTP(secret).at(int(time.time()) + 30 * steps_ahead)
+    return pyotp.TOTP(secret).at(FROZEN_NOW + 30 * steps_ahead)
 
 
 def _wrong(secret: str) -> str:
@@ -289,7 +288,7 @@ def test_pending_secret_restart_requires_password(world: World) -> None:
 def test_setup_does_not_reset_last_step(world: World) -> None:
     h = bearer(login(world, EMAIL))
     _setup(world, h)
-    step = int(time.time()) // 30
+    step = FROZEN_NOW // 30
     with world.db() as db:
         db.execute(update(User).values(mfa_last_step=step))
         db.commit()
