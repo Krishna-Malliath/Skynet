@@ -18,6 +18,24 @@ jobs:
       - run: ruff check .
       - run: mypy
       - run: pytest
+  guard-post:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      REQUIRE_CROSSCHECK: "1"  # the drift tests must run, never skip
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      # cloud-brain deps are installed only so tests/test_crosscheck.py can import gateway
+      - run: pip install -e "cloud-brain[dev]" -e "guard-post[dev]"
+      - run: ruff check .
+        working-directory: guard-post
+      - run: mypy guard_post tests
+        working-directory: guard-post
+      - run: pytest
+        working-directory: guard-post
   postgres:
     runs-on: ubuntu-latest
     timeout-minutes: 20

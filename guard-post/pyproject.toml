@@ -1,0 +1,40 @@
+[project]
+name = "skynet-guard-post"
+version = "0.0.1"
+requires-python = ">=3.11"
+dependencies = ["httpx", "cryptography"]
+
+[project.optional-dependencies]
+dev = ["pytest", "pytest-timeout", "ruff", "mypy"]
+
+[project.scripts]
+guard-post = "guard_post.__main__:main"
+
+[build-system]
+requires = ["setuptools"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["guard_post"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "S"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["guard_post"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S101", "S105", "S106", "S603"]
+
+[tool.mypy]
+strict = true
+files = ["guard_post", "tests"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+timeout = 120
+pythonpath = ["."]
