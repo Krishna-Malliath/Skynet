@@ -54,16 +54,17 @@ ModSecurity cannot express. They are not the default.
   traffic keeps getting 200 after a deliberately failed reload).
 - **Engine in a protecting state:** `SecRuleEngine On`, rules deny with an explicit `status:403`.
   Request bodies over the limit are rejected (`SecRequestBodyLimitAction Reject`), not skipped.
-- **Regex engine error (match limit hit): fail-open, by finding.** The CI prototype showed a
-  validator-accepted rule on a 100 KB body returning 200 in milliseconds, i.e. the match limit stops
-  the regex and ModSecurity treats the rule as not matching (the request is NOT blocked by that
-  rule). A guard rule on `TX:MSC_PCRE_LIMITS_EXCEEDED` (`modsec/pcre-guard.conf`, `pass,log`) makes
-  the event visible, and the prototype asserts that log line plus the control cases (POST bodies are
-  scanned; a short body does not hit the limit). Consequence: an attacker can evade ONE regex rule by
-  sending input that exhausts the limit. Mitigations: body-size limits, non-regex operators
-  (`@detectSQLi`, `@pm`, CRS), and alerting on the guard rule. Policy choice (open, owner): keep
-  `pass` (availability first) or switch the guard to `deny,status:503` (fail-closed, what CRS does
-  by default for this variable); the latter turns a ReDoS input into a cheap 503 for that request only.
+- **Regex engine error (match limit hit): UNPROVEN; owner decision needed.** The node limits are
+  configured and the prototype asserts they equal `NODE_LIMITS`, but it has NOT demonstrated that
+  they bound a pathological regex. In CI a validator-accepted rule on a 100 KB body returned 200 in
+  milliseconds with no PCRE-limit log line, so it is unknown whether the limit fired or the regex
+  never ran long (a regex optimisation or PCRE JIT). A debug-log run is captured in results.json to
+  settle it. Until then do not claim ReDoS is bounded. If the limit does fire, ModSecurity is
+  expected to treat the rule as not matching (fail-open for that rule on that input, so an attacker
+  could evade one regex rule). Mitigations: body-size limits, non-regex operators (`@detectSQLi`,
+  `@pm`, CRS), alerting on `TX:MSC_PCRE_LIMITS_EXCEEDED` (`modsec/pcre-guard.conf`, `pass,log`).
+  Policy (open, owner): keep `pass` (availability first) or `deny,status:503` (fail-closed, the CRS
+  default for this variable).
 - **Agent/cloud down:** traffic is unaffected; the node keeps enforcing the last applied bundle. A
   bundle expires in the agent's accounting, but the file on disk keeps being enforced (the killswitch
   bundle is the only way rules are emptied, and only deliberately).
@@ -89,7 +90,9 @@ swap, reload, ack) against a fake cloud transport, and asserts:
 - benign requests return 200; SQLi in ARGS, a path rule and a blocked IP (`@ipMatch`) return 403; the
   same attacks pass on an identical NGINX port with ModSecurity off, so the 403 comes from ModSecurity;
 - a ReDoS-shaped rule that the cloud validator accepts (`a+a{0,8}a{0,8}a{0,2}aaaaaaab`) against a 100 KB
-  body finishes within 10 s and NGINX keeps serving afterwards;
+  body finishes within 10 s with 200 and NGINX keeps serving afterwards (that the PCRE limit was the
+  cause is NOT asserted: status UNPROVEN, reported as WARN); a short body that matches rule 4 is
+  blocked (403), proving the rule is loaded and evaluated;
 - an invalid rules file fails `nginx -t`, the agent refuses it and the live file is unchanged;
 - after a failed reload NGINX keeps serving with the previous rules;
 - p50/p95 request latency with and without ModSecurity over 300 interleaved requests.
@@ -102,7 +105,7 @@ run would contradict.
 ## Consequences
 
 - One inspection engine and one rule language (ModSecurity) end to end; the cloud validator,
-  signer, agent and node already match this. R-01 is resolved at design level, with working evidence.
+  signer, agent and node already match this. R-01 is resolved at design level; the prototype evidences the control-plane flow and in-process blocking, but not the regex-limit bound (UNPROVEN).
 - The installer/node image must ship NGINX and the connector built together (distro packages or a
   pinned image). The version matrix (R-09/R-10 area) is still open.
 - The "Python sidecar" wording in the source architecture is superseded: the sidecar is the
@@ -115,8 +118,9 @@ run would contradict.
 - Calibrate PCRE and body limits on representative hardware and with OWASP CRS loaded (R-05).
 - The prototype ran only in CI the first time it was written: confirm a green run before relying on
   this ADR; if the image base or an assumption below fails, fix the prototype, not the decision.
-- Does the PCRE match limit apply when libmodsecurity uses PCRE JIT? The ReDoS check measures the
-  outcome, not the mechanism; confirm against the version shipped in the node image.
+- PCRE limit bounding a pathological regex is UNPROVEN (risk R-05 stays open for this point). Read
+  `redos_debug_second_run` in results.json, then build an input that provably exercises PCRE
+  (or test with JIT off) before claiming a bound. Owner decision on fail-open vs deny is also open.
 - Real client IP: production NGINX must set the real client address (`real_ip` from a trusted proxy
   list only). The prototype trusts any `X-Forwarded-For` for test purposes; never copy that.
 - Build the audit-log shipper (async, bounded queue, drop-on-overflow rather than block).
