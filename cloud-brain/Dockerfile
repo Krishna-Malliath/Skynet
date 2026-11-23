@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # Gateway + scheduler image. Build context: this directory.
 # TODO: pin the base image by digest (python:3.11-slim@sha256:...) once verified; see README.
-FROM python:3.11-slim AS build
+FROM python:3.15-slim AS build
 ENV PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
 RUN python -m venv /opt/venv
 ENV PATH=/opt/venv/bin:$PATH
@@ -12,7 +12,7 @@ COPY pyproject.toml ./
 COPY gateway ./gateway
 RUN pip install --no-deps .
 
-FROM python:3.11-slim
+FROM python:3.15-slim
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PATH=/opt/venv/bin:$PATH \
     UVICORN_HOST=0.0.0.0 UVICORN_PORT=8000 UVICORN_WORKERS=2
 RUN groupadd --system --gid 10001 skynet \
