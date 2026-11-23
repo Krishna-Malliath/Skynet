@@ -30,7 +30,14 @@ IMAGE = "skynet-waf-proto:ci"
 BASES = ("debian:bookworm-slim", "ubuntu:22.04")  # tried in order
 WAF, BASE = 18080, 18090  # host ports: ModSecurity on / off
 N_LAT, N_WARM, N_BENIGN = 300, 30, 20
-REDOS_BODY = "q=" + "a" * 100_000  # under SecRequestBodyNoFilesLimit (131072)
+# q=<value> so ARGS sees a value. The trailing "cb" gives the regex's required last char 'b' (so a
+# required-char pre-check cannot reject the subject instantly) without ever forming "aaaaaaab".
+REDOS_BODY = "q=" + "a" * 100_000 + "cb"  # under SecRequestBodyNoFilesLimit (131072)
+EVIDENCE = (
+    "cat /var/log/nginx/error.log /var/log/nginx/modsec_audit.log 2>/dev/null"
+    " | grep -iE 'PCRE limits exceeded|MSC_PCRE_LIMITS_EXCEEDED|match limit|Rule processing failed'"
+    " ; true"
+)
 REDOS_MAX_SECONDS = 10.0
 results: dict[str, Any] = {"checks": [], "latency_ms": {}, "notes": {}}
 failed = False
@@ -185,11 +192,11 @@ def run(docker: str, node: render_rules.Node, rules_dir: Path) -> None:
           d == "ok" and node.applied_seq == 2, f"detail={d}")  # fmt: skip
     time.sleep(1)
     form = {"Content-Type": "application/x-www-form-urlencoded"}
-    guard = "SKYNET-PROTO PCRE limits exceeded"
 
     def guard_hits() -> int:
-        out = sh(docker, "exec", CONTAINER, "grep", "-c", guard, "/var/log/nginx/error.log")
-        return int(out.stdout.strip() or 0)
+        """Lines in the nginx error log / audit log that show a PCRE limit (tolerant match)."""
+        out = sh(docker, "exec", CONTAINER, "sh", "-c", EVIDENCE)
+        return len(out.stdout.splitlines())
 
     # 3a. control: POST bodies ARE inspected, also a 100KB one (rule 1 is a plain @rx on ARGS)
     st, _ = req(WAF, "/", "POST", form, "q=1+union+select+2")
@@ -203,8 +210,9 @@ def run(docker: str, node: render_rules.Node, rules_dir: Path) -> None:
     # 3c. pathological body. With NO limit this is catastrophic: one unbounded + three bounded
     # repeats on an all-'a' subject (no 'b') costs ~N*243 steps per start position. Python re,
     # same pattern: 800 chars 1.2s, 1600 chars 4.9s (quadratic); 100000 chars would take hours.
+    before = guard_hits()
     st, secs = req(WAF, "/", "POST", form, REDOS_BODY, timeout=REDOS_MAX_SECONDS * 3)
-    hits = guard_hits()
+    hits = guard_hits() - before
     results["notes"]["redos_request"] = {
         "status": st,
         "seconds": round(secs, 3),
@@ -255,6 +263,12 @@ def finish(docker: str) -> int:
     results["notes"]["modsec_lib"] = sh(*ex, "sh", "-c", dpkg).stdout.strip()
     if failed:
         print(sh(docker, "logs", "--tail", "40", CONTAINER).stderr[-3000:])
+        for logf in ("/var/log/nginx/error.log", "/var/log/nginx/modsec_audit.log"):
+            tail = sh(*ex, "tail", "-n", "30", logf)
+            print(f"----- last 30 lines of {logf}")
+            print((tail.stdout or tail.stderr)[-6000:])
+        print("----- PCRE/limit evidence lines")
+        print(sh(*ex, "sh", "-c", EVIDENCE).stdout[-3000:])
     sh(docker, "rm", "-f", CONTAINER)
     results["passed"] = not failed
     (HERE / "results.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
