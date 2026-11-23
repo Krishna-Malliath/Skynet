@@ -16,6 +16,7 @@ from gateway.auth import router as auth_router
 from gateway.dashboard import router as dashboard_router
 from gateway.events import router as events_router
 from gateway.intel.api import router as intel_router
+from gateway.preflight import enforce
 from gateway.ratelimit import RateLimiter, RateLimitUnavailable
 from gateway.rules.api import RulesHeaders
 from gateway.rules.api import router as rules_router
@@ -48,6 +49,8 @@ def create_app(settings: Settings | None = None, limiter: RateLimiter | None = N
     app.state.limiter = limiter or RateLimiter.from_url(
         settings.redis_url.get_secret_value(), settings.jwt_secret.get_secret_value().encode()
     )
+
+    enforce(settings, app)  # prod only: refuses to boot on unsafe settings (labels, no values)
 
     key = settings.rule_signing_key  # None: dev boots, but deployment endpoints answer 503
     if key is None and not dev:  # a control plane that cannot sign must not start in production

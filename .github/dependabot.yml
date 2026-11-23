@@ -8,6 +8,14 @@ updates:
     directory: /guard-post
     schedule:
       interval: weekly
+  - package-ecosystem: docker
+    directory: /cloud-brain
+    schedule:
+      interval: weekly
+  - package-ecosystem: docker
+    directory: /guard-post
+    schedule:
+      interval: weekly
   - package-ecosystem: github-actions
     directory: /
     schedule:

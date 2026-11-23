@@ -241,7 +241,8 @@ def test_readyz_503_when_db_down(world: World, tmp_path: Path) -> None:
     assert r.status_code == 503 and r.json() == {"status": "unavailable"}
 
 
-def test_docs_only_in_dev(world: World) -> None:
+def test_docs_only_in_dev(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("gateway.app.enforce", lambda *a, **k: None)  # weak test settings
     assert world.client.get("/openapi.json").status_code == 200  # env defaults to dev
     key = SecretStr("A" * 43 + "=")  # prod must be able to sign
     upd = {"env": "prod", "rule_signing_key": key, "rule_signing_key_id": "k"}

@@ -14,6 +14,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+      - run: pip install --require-hashes -r requirements.txt  # hashed runtime pins; dev tools unpinned
       - run: pip install -e ".[dev]"
       - run: ruff check .
       - run: mypy
@@ -29,6 +30,8 @@ jobs:
         with:
           python-version: "3.11"
       # cloud-brain deps are installed only so tests/test_crosscheck.py can import gateway
+      - run: pip install --require-hashes -r cloud-brain/requirements.txt
+      - run: pip install --require-hashes -r guard-post/requirements.txt
       - run: pip install -e "cloud-brain[dev]" -e "guard-post[dev]"
       - run: ruff check .
         working-directory: guard-post
@@ -65,6 +68,17 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+      - run: pip install --require-hashes -r requirements.txt
       - run: pip install -e ".[dev]"
       - run: alembic upgrade head
       - run: pytest
+  docker:
+    # Build only: no push, no registry login. Actions pinned by tag; SHA pinning is deferred.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t skynet-cloud-brain:ci cloud-brain
+      - run: docker build -t skynet-guard-post:ci guard-post

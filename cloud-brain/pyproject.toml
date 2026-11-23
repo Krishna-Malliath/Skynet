@@ -9,7 +9,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest", "pytest-timeout", "ruff", "mypy", "fakeredis"]
+dev = ["pytest", "pytest-timeout", "ruff", "mypy", "fakeredis", "pyyaml", "types-pyyaml"]
 
 [build-system]
 requires = ["setuptools"]

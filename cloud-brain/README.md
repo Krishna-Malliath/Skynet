@@ -18,7 +18,7 @@ Local run (from this directory, Python 3.11):
 - Required env (no defaults, app refuses to start without them): `SKYNET_JWT_SECRET` (>= 32 chars), `SKYNET_DATABASE_URL`, `SKYNET_MFA_ENCRYPTION_KEY` (Fernet key), `SKYNET_REDIS_URL` (see `../.env.example`).
 - Roles: `admin`, `operator`, `viewer`. Use `require_role(...)` for role checks and `get_scope` / `TenantScope.select(Model)` for every tenant-owned query.
 - Migrations: `SKYNET_DATABASE_URL=... alembic upgrade head` (from this directory); rollback with `alembic downgrade base`.
-- No registration/seed yet: create the first org and user out of band (hash with `gateway.security.hash_password`).
+- No registration endpoint: create the first org and admin with `python -m gateway.admin` (see Operations).
 - Tests use SQLite; tenant isolation still needs a run on real Postgres. Postgres needs a driver (e.g. `psycopg`) installed.
 
 ## MFA and assets (Increment 1, unit 2)
@@ -167,3 +167,30 @@ By default tests use a per-test SQLite file. To run the whole suite (incl. `test
 `SKYNET_TEST_DATABASE_URL=postgresql+psycopg://<POSTGRES_USER>:<POSTGRES_PASSWORD>@localhost:5432/<POSTGRES_DB> pytest`
 
 Each test gets its own throwaway schema (via `search_path`), dropped afterwards; the database itself is not touched. CI runs this in the `postgres` job.
+
+
+## Operations (Increment 7: hardening only, NOT production-ready)
+
+**Bootstrap (no HTTP endpoint).** After `alembic upgrade head` (compose: `docker compose run --rm gateway alembic upgrade head`):
+1. `python -m gateway.admin create-org --name "Acme" --slug acme`
+2. `python -m gateway.admin create-admin --org-slug acme --email you@example.com [--mfa] [--allow-additional]`
+The password is read from a hidden prompt (asked twice), or from a file given by `--password-file` / `SKYNET_ADMIN_PASSWORD_FILE` (a path, never the password itself; one line, <= 1 KiB). Policy: 12-256 chars, at least 5 distinct characters, no `password`/`change_me`, not containing the email local part. It refuses an existing email, and a second admin in an org unless `--allow-additional`. `--mfa` enrols TOTP and prints the otpauth URI ONCE to stderr, only when stdin and stderr are a terminal (otherwise exit 6, nothing created). Each command writes an audit row with `actor: cli`. Before writing it prints the target as `database: host/dbname` (no credentials) and, with `SKYNET_ENV=prod`, refuses (exit 7) when preflight would fail. The MFA URI is printed BEFORE the commit; if it cannot be written nothing is stored. Lost authenticator: `python -m gateway.admin reset-mfa --email you@example.com` (TTY only, audited, issues a new secret and clears lockouts). The password file must be a regular file (symlinks refused), <= 1 KiB, and on POSIX not group/other readable (`chmod 600`). Output is fixed labels only. Exit codes: 0 ok, 2 usage, 3 invalid input or weak password, 4 org/user not found, 5 already exists, 6 MFA needs a TTY, 7 configuration, preflight or database error.
+
+**Preflight.** With `SKYNET_ENV=prod` (the default) the app refuses to boot (`RuntimeError`, labels only) when: JWT secret < 48 chars, low-entropy or placeholder-like; no rule signing key; `SKYNET_TRUSTED_PROXIES` and `SKYNET_TRUSTED_PROXY_HOPS` disagree (one set, the other not); docs/OpenAPI enabled; SQLite database URL; Redis URL without a password or with one shorter than 24 chars; Redis not on `rediss://` and Postgres without `sslmode=require|verify-ca|verify-full`, unless `SKYNET_ALLOW_INSECURE_TRANSPORT=true` (compose sets it because the backend network is internal; do not use it across hosts). `python -m gateway.intel` runs the same gate. `python -m gateway` runs the same check without starting anything (exit 0/1).
+
+**Images and compose.** `cloud-brain/Dockerfile` (gateway; the same image runs the scheduler: `python -m gateway.intel serve`) and `guard-post/Dockerfile`: multi-stage, `python:3.11-slim`, non-root uid, no build tools in the final image, exec-form CMD, read-only-rootfs friendly. uvicorn runs with `--no-proxy-headers`; worker count comes from `UVICORN_WORKERS` (`GATEWAY_WORKERS` in compose). `docker-compose.yml` runs postgres, redis, gateway and scheduler: `backend` network is `internal`, only gateway publishes a port (`127.0.0.1:${GATEWAY_PORT:-8000}`), `cap_drop: ALL` (postgres/redis re-add only what their entrypoints need), `no-new-privileges`, read-only rootfs with tmpfs, memory/cpu/pids limits, healthcheck-gated `depends_on`. Gateway and scheduler also join `edge` for outbound access (AI provider, threat feeds); egress is NOT filtered. Postgres/redis no longer publish ports: use `docker compose exec`. Passwords in `.env` must be URL-safe (and contain no `$`) because compose embeds them in the DB/Redis URLs and the Redis config. `.env.example` leaves every password and secret blank so compose refuses to start until you set your own. Redis reads its password from a generated config file (compose `configs`, needs compose >= 2.23), not from the command line; the file is mode 0444 inside the container, readable by any process there. Images are pinned to minor tags (`postgres:16.4`, `redis:7.4`), not digests.
+
+**Env var checklist (names only).** Required: `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`, `REDIS_PASSWORD`, `SKYNET_JWT_SECRET`, `SKYNET_MFA_ENCRYPTION_KEY`; required when `SKYNET_ENV=prod`: `SKYNET_RULE_SIGNING_KEY`, `SKYNET_RULE_SIGNING_KEY_ID`. Optional: `SKYNET_ENV` (unset = prod; set `dev` yourself only for host-run local development: `.env.example` does not), `SKYNET_ALLOW_INSECURE_TRANSPORT`, `SKYNET_TRUSTED_PROXIES`, `SKYNET_TRUSTED_PROXY_HOPS`, `SKYNET_NVD_API_KEY`, `SKYNET_ABUSEIPDB_API_KEY`, `SKYNET_ANTHROPIC_API_KEY`, `GATEWAY_PORT`, `GATEWAY_WORKERS`, `SKYNET_ADMIN_PASSWORD_FILE` (CLI only), plus the tuning variables in `../.env.example`.
+
+**Dependency locks.** `requirements.txt` in `cloud-brain/` and `guard-post/` (the name Dependabot reads) is generated by `pip-compile --generate-hashes --strip-extras -o requirements.txt pyproject.toml` (pip-tools 7.7, run on Windows/py3.11; pip-tools hashes every release file of each pinned version, Linux wheels included; there is no `--universal`, so a platform-only dependency would be missed: tzdata, a Windows-only extra, is present and harmless). Runtime dependencies only. Docker builds and CI install them with `pip install --require-hashes -r requirements.txt`; dev tools stay unpinned. The build backend (setuptools) that `pip install --no-deps .` fetches in build isolation is NOT hash-pinned. TODO: regenerate on Linux in CI and add a drift check (CI does not verify the lock matches `pyproject.toml`). Dependabot also watches the docker ecosystem.
+
+**CI.** A `docker` job only runs `docker build` for both images (no push, no registry login, `contents: read`, 15 min). Actions are pinned by tag; SHA pinning is deferred. TODO: pin base images (`python:3.11-slim`, `postgres:16`, `redis:7`) by digest once the digests are verified from the registry.
+
+**Still missing for production.**
+- Risk register R-01..R-08 (`docs-pack/.../risks-and-open-questions.md`) is unresolved (WAF/sidecar boundary, auth ownership, RBAC naming, key columns, auto-deploy limits, Android engine, SNI coverage, Redis Streams vs Celery).
+- No KMS/Vault, no key rotation (JWT, MFA Fernet key, rule signing key are plain env values).
+- No backup or restore runbook for Postgres; no tested restore.
+- No monitoring, alerting, metrics or log shipping; no append-only audit storage.
+- No TLS termination or reverse proxy shown (gateway publishes plain HTTP on loopback); no egress allowlist; no WAF.
+- No WAF node image for guard-post (its Dockerfile cannot validate/reload a real WAF).
+- Unverified: the Docker builds, the compose file (`docker compose config` and `up`), the capability sets for postgres/redis, and the lock files on Linux have never been run.

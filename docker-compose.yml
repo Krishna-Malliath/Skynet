@@ -1,26 +1,120 @@
-# LOCAL DEV ONLY. Not for production. Credentials come from .env (see .env.example).
+# Hardened baseline, NOT production: no TLS termination, no backups, no monitoring (see cloud-brain README).
+# Secrets come from .env (see .env.example); compose refuses to start when a required one is unset.
+# Postgres/redis publish NO ports; reach them with `docker compose exec`. Only gateway is published (loopback).
+x-hardened: &hardened
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  restart: unless-stopped
+  pids_limit: 256
+
+x-app-env: &app-env
+  SKYNET_ENV: ${SKYNET_ENV:-prod}
+  SKYNET_JWT_SECRET: ${SKYNET_JWT_SECRET:?set in .env}
+  SKYNET_MFA_ENCRYPTION_KEY: ${SKYNET_MFA_ENCRYPTION_KEY:?set in .env}
+  SKYNET_RULE_SIGNING_KEY: ${SKYNET_RULE_SIGNING_KEY:-}
+  SKYNET_RULE_SIGNING_KEY_ID: ${SKYNET_RULE_SIGNING_KEY_ID:-}
+  # Passwords must be URL-safe (no @ : / % ?) because they are embedded in these URLs.
+  SKYNET_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:?set in .env}:${POSTGRES_PASSWORD:?set in .env}@postgres:5432/${POSTGRES_DB:?set in .env}
+  SKYNET_REDIS_URL: redis://:${REDIS_PASSWORD:?set in .env}@redis:6379/0
+  # backend network is internal (no TLS inside it); never set this true across hosts
+  SKYNET_ALLOW_INSECURE_TRANSPORT: ${SKYNET_ALLOW_INSECURE_TRANSPORT:-true}
+  SKYNET_TRUSTED_PROXY_HOPS: ${SKYNET_TRUSTED_PROXY_HOPS:-0}
+  SKYNET_TRUSTED_PROXIES: ${SKYNET_TRUSTED_PROXIES:-}
+  SKYNET_NVD_API_KEY: ${SKYNET_NVD_API_KEY:-}
+  SKYNET_ABUSEIPDB_API_KEY: ${SKYNET_ABUSEIPDB_API_KEY:-}
+  SKYNET_ANTHROPIC_API_KEY: ${SKYNET_ANTHROPIC_API_KEY:-}
+
 services:
   postgres:
-    image: postgres:16
+    <<: *hardened
+    image: postgres:16.4
     environment:
       POSTGRES_USER: ${POSTGRES_USER:?set in .env}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set in .env}
       POSTGRES_DB: ${POSTGRES_DB:?set in .env}
-    ports:
-      - "127.0.0.1:5432:5432"
+    # the entrypoint chowns the data dir and drops to the postgres user: it needs these five
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
+    read_only: true
+    tmpfs: [/tmp, /var/run/postgresql]
     volumes:
       - pgdata:/var/lib/postgresql/data
+    networks: [backend]
+    mem_limit: 1g
+    cpus: 1.0
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 5s
+      timeout: 5s
+      retries: 10
   redis:
-    image: redis:7
-    command:
-      - redis-server
-      - --requirepass
-      - ${REDIS_PASSWORD:?set in .env}
-      - --maxmemory
-      - 128mb
-      - --maxmemory-policy
-      - noeviction
+    <<: *hardened
+    image: redis:7.4
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?set in .env}
+    command: [redis-server, /etc/redis/redis.conf]  # password in the config, not in argv
+    configs:
+      - source: redis_conf
+        target: /etc/redis/redis.conf
+        mode: 0444
+    cap_add: [CHOWN, SETGID, SETUID]
+    read_only: true
+    tmpfs: [/tmp]
+    volumes:
+      - redisdata:/data
+    networks: [backend]
+    mem_limit: 256m
+    cpus: 0.5
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli --no-auth-warning -a \"$$REDIS_PASSWORD\" ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+  gateway:
+    <<: *hardened
+    build: ./cloud-brain
+    image: skynet-cloud-brain:local
+    environment:
+      <<: *app-env
+      UVICORN_WORKERS: ${GATEWAY_WORKERS:-2}
     ports:
-      - "127.0.0.1:6379:6379"
+      - "127.0.0.1:${GATEWAY_PORT:-8000}:8000"
+    read_only: true
+    tmpfs: [/tmp]
+    # backend is internal-only; edge gives the published port and outbound access (AI provider)
+    networks: [backend, edge]
+    mem_limit: 512m
+    cpus: 1.0
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+  scheduler:
+    <<: *hardened
+    image: skynet-cloud-brain:local
+    command: ["python", "-m", "gateway.intel", "serve"]
+    environment: *app-env
+    read_only: true
+    tmpfs: [/tmp]
+    # no listener: the image HEALTHCHECK (HTTP) does not apply
+    healthcheck:
+      disable: true
+    # outbound access to the threat feeds (edge); no published ports
+    networks: [backend, edge]
+    mem_limit: 256m
+    cpus: 0.5
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      gateway: {condition: service_healthy}  # the gateway service builds the shared image
+configs:
+  redis_conf:
+    content: |
+      requirepass ${REDIS_PASSWORD:?set in .env}
+      maxmemory 128mb
+      maxmemory-policy noeviction
+networks:
+  backend:
+    internal: true
+  edge: {}
 volumes:
   pgdata:
+  redisdata:

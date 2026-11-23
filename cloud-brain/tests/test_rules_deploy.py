@@ -874,8 +874,12 @@ def test_engine_hides_parameters_and_deployment_500s_log_only_the_type(
     assert "secret-rule-text" not in caplog.text and not any(x.exc_info for x in caplog.records)
 
 
-def test_startup_fails_without_a_signing_key_outside_dev() -> None:
+def test_startup_fails_without_a_signing_key_outside_dev(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from gateway.app import create_app
+
+    monkeypatch.setattr("gateway.app.enforce", lambda *a, **k: None)  # preflight has its own tests
 
     base: dict[str, Any] = {
         "jwt_secret": TEST_SECRET + "-prod", "mfa_encryption_key": TEST_MFA_KEY,

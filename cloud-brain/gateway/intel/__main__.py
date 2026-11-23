@@ -23,6 +23,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from gateway.intel.feeds import FEEDS
 from gateway.intel.ingest import recompute_stale, release_held, run
 from gateway.intel.scheduler import serve
+from gateway.preflight import enforce
 from gateway.settings import Settings
 
 
@@ -49,6 +50,7 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO)
     settings = Settings()  # required fields come from the environment
+    enforce(settings)  # prod only: same boot gate as the gateway
     engine = create_engine(settings.database_url.get_secret_value())
     if args.cmd == "serve":
         old: dict[signal.Signals, Any] = {}

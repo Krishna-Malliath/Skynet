@@ -22,6 +22,9 @@ class Settings(BaseSettings):
     mfa_encryption_key: SecretStr = Field(min_length=32)
     # Rate-limit store; the password lives inside the URL (redis://:pw@host:6379/0).
     redis_url: SecretStr
+    # prod preflight demands rediss:// and postgres sslmode=require; true waives both (for a
+    # private network such as the compose backend network). Never set it for a public path.
+    allow_insecure_transport: bool = False
     # Proxies in front of the app whose X-Forwarded-For entries are trusted (0 = ignore header).
     trusted_proxy_hops: int = Field(default=0, ge=0, le=5)
     # CIDRs of those proxies (env: comma-separated). X-Forwarded-For is honored only when the
