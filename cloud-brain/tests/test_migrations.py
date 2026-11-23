@@ -106,3 +106,25 @@ def test_0010_keeps_existing_data_and_enforces_ai_constraints(cfg: Config, db_ur
             put("failed", "free text")  # error is a fixed label
     finally:
         engine.dispose()
+
+
+def test_0011_adds_and_drops_dashboard_indexes(cfg: Config, db_url: str) -> None:
+    names = {
+        "ix_attack_events_org_id_timestamp_source_ip",
+        "ix_attack_events_org_id_timestamp_attack_type",
+        "ix_attack_events_org_id_created_at",
+    }
+
+    def index_names() -> set[str]:
+        engine = create_engine(db_url)
+        try:
+            return {str(i["name"]) for i in inspect(engine).get_indexes("attack_events")}
+        finally:
+            engine.dispose()
+
+    command.upgrade(cfg, "0010")
+    assert not names & index_names()
+    command.upgrade(cfg, "0011")
+    assert names <= index_names()
+    command.downgrade(cfg, "0010")
+    assert not names & index_names()

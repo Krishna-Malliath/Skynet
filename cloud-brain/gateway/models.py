@@ -149,6 +149,11 @@ class AttackEvent(Base):
         Index("ix_attack_events_asset_id_timestamp", "asset_id", "timestamp"),
         Index("ix_attack_events_org_id_attack_type", "org_id", "attack_type"),
         Index("ix_attack_events_org_id_source_ip", "org_id", "source_ip"),
+        Index("ix_attack_events_org_id_timestamp_source_ip", "org_id", "timestamp", "source_ip"),
+        Index(
+            "ix_attack_events_org_id_timestamp_attack_type", "org_id", "timestamp", "attack_type"
+        ),
+        Index("ix_attack_events_org_id_created_at", "org_id", "created_at"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)

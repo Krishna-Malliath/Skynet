@@ -61,6 +61,8 @@ class Settings(BaseSettings):
     # JSON escapes can expand it up to 6x).
     rate_rules_write_per_minute: int = Field(default=60, ge=1, le=6000)
     rate_rules_read_per_minute: int = Field(default=600, ge=1, le=60_000)
+    rate_dashboard_read_per_minute: int = Field(default=30, ge=1, le=60_000)  # per user
+    rate_dashboard_org_per_minute: int = Field(default=300, ge=1, le=600_000)  # per org
     rules_max_body_bytes: int = Field(default=32_768, ge=4096, le=262_144)
     # Rule deployment. Signing key = base64 of a 32-byte Ed25519 seed (env only). Without it the
     # app still boots, but deployment endpoints answer 503. Replace with KMS/Vault later.

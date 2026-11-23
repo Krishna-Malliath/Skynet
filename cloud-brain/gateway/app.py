@@ -13,6 +13,7 @@ from gateway.ai.api import router as ai_router
 from gateway.ai.provider import build_provider
 from gateway.assets import router as assets_router
 from gateway.auth import router as auth_router
+from gateway.dashboard import router as dashboard_router
 from gateway.events import router as events_router
 from gateway.intel.api import router as intel_router
 from gateway.ratelimit import RateLimiter, RateLimitUnavailable
@@ -81,6 +82,7 @@ def create_app(settings: Settings | None = None, limiter: RateLimiter | None = N
     app.include_router(assets_router)
     app.include_router(sensor_router)
     app.include_router(events_router)
+    app.include_router(dashboard_router)
     app.include_router(intel_router)
     app.include_router(rules_router)
     app.include_router(deploy_router)

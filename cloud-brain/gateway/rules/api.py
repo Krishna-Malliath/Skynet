@@ -66,7 +66,7 @@ from gateway.rules.validate import (
 from gateway.sensor import _parse, _read_capped
 from gateway.settings import Settings
 
-NO_STORE_PREFIXES = ("/rules", "/deployments", "/sensor/deploy", "/ai", "/orgs")  # +rollout API
+NO_STORE_PREFIXES = ("/rules", "/deployments", "/sensor/deploy", "/ai", "/orgs", "/dashboard")
 AI_AUTHOR = "ai:rule-writer"  # author marker of a non-human version (changed_by stays NULL)
 
 
