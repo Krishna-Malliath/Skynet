@@ -82,3 +82,26 @@ jobs:
       - uses: actions/checkout@v4
       - run: docker build -t skynet-cloud-brain:ci cloud-brain
       - run: docker build -t skynet-guard-post:ci guard-post
+  waf-prototype:
+    # R-01 evidence (docs/adr/ADR-001-waf-boundary.md): real guard-post agent -> NGINX + ModSecurity v3
+    # in a container. No secrets, no push, no registry login (base image is pulled from Docker Hub).
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install --require-hashes -r cloud-brain/requirements.txt
+      - run: pip install --require-hashes -r guard-post/requirements.txt
+      - run: pip install -e "cloud-brain[dev]" -e "guard-post[dev]"
+      - run: ruff check --config cloud-brain/pyproject.toml waf-prototype
+      - run: python waf-prototype/run_prototype.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: waf-prototype-results
+          path: waf-prototype/results.json
+          if-no-files-found: warn

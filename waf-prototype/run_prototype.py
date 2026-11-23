@@ -1,0 +1,289 @@
+"""R-01 prototype: ModSecurity v3 in-process in NGINX is the only inspector; guard-post is a
+control-plane sidecar. Needs Docker. Run from the repo root after
+`pip install -e "cloud-brain[dev]" -e "guard-post[dev]"`:  python waf-prototype/run_prototype.py
+Writes waf-prototype/results.json (and $GITHUB_STEP_SUMMARY when set). Exit 1 if any check fails.
+Latency numbers from a shared runner are INDICATIVE ONLY. No secrets are used or printed."""
+
+# ruff: noqa: S404, S603, S607, E402, I001
+import http.client
+import json
+import os
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+import render_rules
+from node_cmd import CONTAINER
+
+from guard_post.apply import HEADER, ApplyError, apply_rules
+from guard_post.verify import NODE_LIMITS
+
+IMAGE = "skynet-waf-proto:ci"
+BASES = ("debian:bookworm-slim", "ubuntu:22.04")  # tried in order
+WAF, BASE = 18080, 18090  # host ports: ModSecurity on / off
+N_LAT, N_WARM, N_BENIGN = 300, 30, 20
+REDOS_BODY = "q=" + "a" * 100_000  # under SecRequestBodyNoFilesLimit (131072)
+REDOS_MAX_SECONDS = 10.0
+results: dict[str, Any] = {"checks": [], "latency_ms": {}, "notes": {}}
+failed = False
+
+
+def check(name: str, ok: bool, detail: str = "") -> None:
+    global failed
+    failed |= not ok
+    results["checks"].append({"name": name, "ok": ok, "detail": detail})
+    print(f"[{'PASS' if ok else 'FAIL'}] {name} {detail}", flush=True)
+
+
+def sh(*args: str, timeout: float = 300) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(args, capture_output=True, text=True, timeout=timeout, check=False)
+
+
+def req(
+    port: int,
+    path: str = "/",
+    method: str = "GET",
+    headers: dict[str, str] | None = None,
+    body: str | None = None,
+    timeout: float = 30,
+) -> tuple[int, float]:
+    """(status, seconds); status 0 on a connection error or timeout."""
+    t0 = time.perf_counter()
+    try:
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+        c.request(method, path, body=body, headers=headers or {})
+        r = c.getresponse()
+        r.read()
+        c.close()
+        return r.status, time.perf_counter() - t0
+    except (OSError, http.client.HTTPException):
+        return 0, time.perf_counter() - t0
+
+
+def build_image(docker: str) -> str:
+    for base in BASES:
+        r = sh(docker, "build", "--build-arg", f"BASE={base}", "-t", IMAGE, str(HERE), timeout=900)
+        if r.returncode == 0:
+            return base
+        print(f"image build failed on {base}:\n{r.stderr[-1500:]}", flush=True)
+    raise SystemExit("could not build the NGINX+ModSecurity image on any base")
+
+
+def wait_ready() -> bool:
+    for _ in range(60):
+        if req(WAF, timeout=2)[0] == 200 and req(BASE, timeout=2)[0] == 200:
+            return True
+        time.sleep(0.5)
+    return False
+
+
+def pct(xs: list[float], p: float) -> float:
+    s = sorted(xs)
+    return s[min(len(s) - 1, int(p * len(s)))]
+
+
+def stats(xs: list[float]) -> dict[str, float]:
+    return {
+        "p50": round(pct(xs, 0.5), 3),
+        "p95": round(pct(xs, 0.95), 3),
+        "mean": round(statistics.fmean(xs), 3),
+    }
+
+
+def functional(label: str) -> None:
+    """benign -> 200; SQLi in ARGS, path rule, blocked IP -> 403."""
+    attacks = {
+        "sqli_args": ("/?id=1+union+select+password+from+users", {}),
+        "path_rule": ("/admin/panel", {}),
+        "blocked_ip": ("/?q=hello", {"X-Forwarded-For": "45.33.32.156"}),
+    }
+    codes = [req(WAF, f"/?q=hello{i}")[0] for i in range(N_BENIGN)]
+    codes.append(req(WAF, "/?q=hello", headers={"X-Forwarded-For": "203.0.113.9"})[0])
+    check(f"{label}: {len(codes)} benign requests -> 200", set(codes) == {200}, str(set(codes)))
+    for name, (path, hdr) in attacks.items():
+        st, _ = req(WAF, path, headers=hdr)
+        check(f"{label}: {name} -> 403", st == 403, f"got {st}")
+
+
+def limits_in_conf() -> dict[str, int]:
+    out: dict[str, int] = {}
+    for line in (HERE / "modsec" / "modsecurity.conf").read_text().splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0] in NODE_LIMITS:
+            out[parts[0]] = int(parts[1])
+    return out
+
+
+def run(docker: str, node: render_rules.Node, rules_dir: Path) -> None:
+    r = sh(docker, "run", "-d", "--name", CONTAINER, "-p", f"127.0.0.1:{WAF}:8080",
+           "-p", f"127.0.0.1:{BASE}:8090", "-v", f"{rules_dir}:/etc/nginx/modsec/skynet:ro",
+           IMAGE)  # fmt: skip
+    check("container started", r.returncode == 0, r.stderr[-300:])
+    if r.returncode != 0:
+        return
+    if not wait_ready():
+        check("nginx ready", False, sh(docker, "logs", CONTAINER).stderr[-1500:])
+        return
+    check("nginx ready with empty SKYNET rules", True)
+    t = sh(docker, "exec", CONTAINER, "nginx", "-t")
+    check("nginx -t passes on the baseline config", t.returncode == 0, t.stderr[-300:])
+
+    # 1. deploy through the real agent; functional behaviour
+    d = node.deploy([1, 2, 3])
+    check("agent applied bundle seq=1 (verify, render, nginx -t, swap, reload)",
+          d == "ok" and node.applied_seq == 1, f"detail={d}")  # fmt: skip
+    ack = {"seq": 1, "state": "applied", "reason": "ok"}
+    check("ack applied/ok sent", node.acks[-1:] == [ack], str(node.acks[-1:]))
+    time.sleep(1)  # reload is asynchronous: let the new workers take over
+    functional("modsec ON")
+    base_codes = [
+        req(BASE, p, headers=h)[0]
+        for p, h in (
+            ("/?id=1+union+select+password+from+users", {}),
+            ("/admin/panel", {}),
+            ("/?q=x", {"X-Forwarded-For": "45.33.32.156"}),
+        )
+    ]
+    check("baseline (ModSecurity off) lets the same attacks through", base_codes == [200] * 3,
+          str(base_codes))  # fmt: skip
+
+    # 2. latency, interleaved so drift hits both equally
+    on: list[float] = []
+    off: list[float] = []
+    for i in range(N_WARM + N_LAT):
+        a, ta = req(WAF, f"/?q=item{i}&page=2")
+        b, tb = req(BASE, f"/?q=item{i}&page=2")
+        if a != 200 or b != 200:
+            check("latency loop saw only 200s", False, f"{a}/{b} at {i}")
+            break
+        if i >= N_WARM:
+            on.append(ta * 1000)
+            off.append(tb * 1000)
+    if len(on) == N_LAT:
+        results["latency_ms"] = {
+            "requests": N_LAT,
+            "modsec_on": stats(on),
+            "modsec_off": stats(off),
+            "overhead_p50": round(pct(on, 0.5) - pct(off, 0.5), 3),
+            "overhead_p95": round(pct(on, 0.95) - pct(off, 0.95), 3),
+            "rules": 3,
+            "caveat": "shared CI runner, loopback, indicative only",
+        }
+    check("latency measured", len(on) == N_LAT, json.dumps(results["latency_ms"]))
+
+    # 3. ReDoS-shaped but validator-accepted rule: bounded by SecPcreMatchLimit
+    d = node.deploy([1, 2, 3, 4])
+    check("agent applied bundle seq=2 (adds ReDoS-shaped rule)",
+          d == "ok" and node.applied_seq == 2, f"detail={d}")  # fmt: skip
+    time.sleep(1)
+    st, secs = req(WAF, "/", "POST", {"Content-Type": "application/x-www-form-urlencoded"},
+                   REDOS_BODY, timeout=REDOS_MAX_SECONDS * 3)  # fmt: skip
+    results["notes"]["redos_request"] = {"status": st, "seconds": round(secs, 3)}
+    check(f"ReDoS-shaped 100KB body completes < {REDOS_MAX_SECONDS}s (status {st})",
+          st in (200, 403, 413, 500) and secs < REDOS_MAX_SECONDS, f"{secs:.2f}s")  # fmt: skip
+    st2, _ = req(WAF, "/?q=after", timeout=5)
+    check("nginx still serves right after the ReDoS request", st2 == 200, f"got {st2}")
+
+    # 4. an invalid candidate never reaches the live file (real agent apply path)
+    live = node.file_sha()
+    try:
+        apply_rules(node.cfg, HEADER + "SecRuleBogusDirective on\n")
+        check("invalid candidate refused by nginx -t", False, "no error raised")
+    except ApplyError as e:
+        ok = e.reason == "apachectl_test_failed"
+        check("invalid candidate refused by nginx -t", ok, e.reason)
+    check("live rules file unchanged after the refused candidate", node.file_sha() == live)
+    functional("after refused candidate")
+
+    # 5. a failed reload (file broken behind the agent's back) keeps the last-good config running
+    good = node.rules_path.read_bytes()
+    node.rules_path.write_bytes(good + b"SecRuleBogusDirective on\n")
+    t = sh(docker, "exec", CONTAINER, "nginx", "-t")
+    check("nginx -t fails on a broken live rules file", t.returncode != 0, t.stderr[-200:])
+    sh(docker, "exec", CONTAINER, "nginx", "-s", "reload")  # exit 0 even if the reload fails
+    time.sleep(3)
+    log = sh(docker, "exec", CONTAINER, "cat", "/var/log/nginx/error.log").stdout
+    results["notes"]["emerg_logged_on_failed_reload"] = "[emerg]" in log
+    functional("after FAILED reload (old workers keep serving)")
+    node.rules_path.write_bytes(good)
+    sh(docker, "exec", CONTAINER, "nginx", "-s", "reload")
+    time.sleep(2)
+    functional("after restore")
+
+    # 6. telemetry: informational only (the audit write is synchronous and in-process)
+    wc = sh(docker, "exec", CONTAINER, "sh", "-c", "wc -l < /var/log/nginx/modsec_audit.log")
+    results["notes"]["audit_log_json_lines"] = wc.stdout.strip()
+
+
+def finish(docker: str) -> int:
+    ex = (docker, "exec", CONTAINER)
+    results["notes"]["nginx_version"] = sh(*ex, "nginx", "-v").stderr.strip()
+    dpkg = "dpkg -l 'libmodsecurity*' | grep '^ii' | tr -s ' ' | cut -d' ' -f2,3"
+    results["notes"]["modsec_lib"] = sh(*ex, "sh", "-c", dpkg).stdout.strip()
+    if failed:
+        print(sh(docker, "logs", "--tail", "40", CONTAINER).stderr[-3000:])
+    sh(docker, "rm", "-f", CONTAINER)
+    results["passed"] = not failed
+    (HERE / "results.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
+    lat = results["latency_ms"]
+    rows = "\n".join(
+        f"| {'PASS' if c['ok'] else 'FAIL'} | {c['name']} |" for c in results["checks"]
+    )
+    md = f"## WAF prototype (R-01)\n\n| result | check |\n|---|---|\n{rows}\n\n"
+    if lat:
+        md += (
+            f"Latency over {lat['requests']} requests (ms, shared runner, indicative only): "
+            f"ON p50 {lat['modsec_on']['p50']} p95 {lat['modsec_on']['p95']}; "
+            f"OFF p50 {lat['modsec_off']['p50']} p95 {lat['modsec_off']['p95']}\n"
+        )
+    print(md)
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+            f.write(md)
+    return 1 if failed else 0
+
+
+def main() -> int:
+    docker = shutil.which("docker")
+    if not docker:
+        print("docker not found; this prototype needs Docker", file=sys.stderr)
+        return 2
+    # the node settings in modsecurity.conf must be the ones guard-post pins
+    have = limits_in_conf()
+    check("modsecurity.conf limits == guard-post NODE_LIMITS", have == NODE_LIMITS, str(have))
+    results["notes"]["image_base"] = build_image(docker)
+    sh(docker, "rm", "-f", CONTAINER)
+    root = Path(tempfile.mkdtemp(prefix="skynet-waf-"))
+    rules_dir = root / "rules"
+    rules_dir.mkdir()
+    rules_dir.chmod(0o755)  # the container (root) reads it; guard-post wants it not group-writable
+    live = rules_dir / "skynet-rules.conf"
+    live.write_text(HEADER, encoding="ascii")  # empty baseline so nginx can start
+    live.chmod(0o644)
+    node_cmd = str(HERE / "node_cmd.py")
+    node = render_rules.Node(
+        root, rules_dir,
+        [sys.executable, node_cmd, docker, "validate", "{file}"],
+        [sys.executable, node_cmd, docker, "reload"],
+    )  # fmt: skip
+    try:
+        run(docker, node, rules_dir)
+    except Exception as e:  # noqa: BLE001 - any harness error is a failed run, not a crash
+        check("harness ran without exceptions", False, f"{type(e).__name__}: {e}")
+    finally:
+        node.close()
+        code = finish(docker)
+        shutil.rmtree(root, ignore_errors=True)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
