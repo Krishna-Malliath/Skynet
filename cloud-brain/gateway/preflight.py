@@ -1,7 +1,7 @@
 """Production boot gate. Fixed labels only: a message never contains a secret or a setting value."""
 
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 from sqlalchemy.engine import make_url
 
@@ -9,13 +9,12 @@ from gateway.settings import Settings
 
 _WEAK_WORDS = ("change_me", "changeme", "secret", "password", "synthetic", "example")
 MIN_REDIS_PASSWORD = 24
-_SSL_MODES = ("require", "verify-ca", "verify-full")
 MIN_JWT_SECRET = 48  # secrets.token_urlsafe(48) is 64 chars
 
 
 def problems(settings: Settings, app: Any = None) -> list[str]:
-    """Labels of every production rule the settings break; empty outside prod."""
-    if settings.env != "prod":
+    """Labels of every production rule the settings break; empty only for env=dev."""
+    if settings.env == "dev":  # test is enforced like prod: it must not fail open
         return []
     out: list[str] = []
     jwt = settings.jwt_secret.get_secret_value()
@@ -36,11 +35,19 @@ def problems(settings: Settings, app: Any = None) -> list[str]:
     elif len(redis.password) < MIN_REDIS_PASSWORD:
         out.append("redis_password_short")
     if not settings.allow_insecure_transport:
+        q = {k.lower(): str(v).lower() for k, v in parse_qsl(redis.query)}
         if redis.scheme != "rediss":
             out.append("redis_not_tls")
+        elif q.get("ssl_cert_reqs") in ("none", "optional") or q.get("ssl_check_hostname") in (
+            "false", "0", "no", "off",
+        ):
+            out.append("redis_tls_unverified")
         db = make_url(settings.database_url.get_secret_value())
-        if db.drivername.startswith("postgres") and db.query.get("sslmode") not in _SSL_MODES:
-            out.append("database_sslmode_missing")
+        mode, root = db.query.get("sslmode"), db.query.get("sslrootcert")
+        if db.drivername.startswith("postgres") and not (
+            mode == "verify-full" or (mode == "verify-ca" and root)
+        ):
+            out.append("database_sslmode_weak")  # require/prefer/missing do not verify the server
     return out
 
 

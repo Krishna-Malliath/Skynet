@@ -16,7 +16,8 @@ x-app-env: &app-env
   # Passwords must be URL-safe (no @ : / % ?) because they are embedded in these URLs.
   SKYNET_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:?set in .env}:${POSTGRES_PASSWORD:?set in .env}@postgres:5432/${POSTGRES_DB:?set in .env}
   SKYNET_REDIS_URL: redis://:${REDIS_PASSWORD:?set in .env}@redis:6379/0
-  # backend network is internal (no TLS inside it); never set this true across hosts
+  # backend network is internal (no TLS inside it): explicit opt-out of the rediss:// and
+  # sslmode=verify-full checks; never set this true across hosts
   SKYNET_ALLOW_INSECURE_TRANSPORT: ${SKYNET_ALLOW_INSECURE_TRANSPORT:-true}
   SKYNET_TRUSTED_PROXY_HOPS: ${SKYNET_TRUSTED_PROXY_HOPS:-0}
   SKYNET_TRUSTED_PROXIES: ${SKYNET_TRUSTED_PROXIES:-}
