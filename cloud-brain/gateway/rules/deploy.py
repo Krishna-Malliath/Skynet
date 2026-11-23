@@ -14,15 +14,19 @@ Audit rows carry seq/kind/status/hash only, never rule content. A missing signin
 """
 
 import hashlib
+import math
+import threading
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Collection
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal, Self
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
@@ -203,23 +207,30 @@ def _detail(scope: TenantScope, dep_id: uuid.UUID) -> DeploymentDetail:
 
 
 def _cas(
-    scope: TenantScope, dep: RuleDeployment, frm: tuple[str, ...], to: str, **vals: Any
-) -> bool:
+    scope: TenantScope, dep: RuleDeployment, frm: tuple[str, ...], to: str,
+    fail_version: int | None = None, **vals: Any,
+) -> bool:  # fmt: skip
     """The ONLY deployment status writer: one conditional UPDATE; False if somebody got there
-    first (or the one-serving / one-pending index refused it)."""
+    first (or the one-serving / one-pending index refused it). `fail_version`: the failed-ack
+    counter read together with the gate counts; a failed ack landing since makes this a no-op."""
+    conds = [
+        RuleDeployment.id == dep.id,
+        RuleDeployment.org_id == scope.org_id,
+        RuleDeployment.status.in_(frm),
+    ]
+    if fail_version is not None:
+        conds.append(RuleDeployment.fail_version == fail_version)
     try:
         res = scope.db.execute(
             update(RuleDeployment)
-            .where(
-                RuleDeployment.id == dep.id,
-                RuleDeployment.org_id == scope.org_id,
-                RuleDeployment.status.in_(frm),
-            )
+            .where(*conds)
             .values(status=to, updated_at=_now(), **vals)
             .execution_options(synchronize_session=False)
         )
     except IntegrityError:
         return False
+    if to not in PENDING:
+        _FLEETS.drop(dep.id)  # terminal or serving: its cohort is never consulted again
     return _rowcount(res) == 1
 
 
@@ -269,8 +280,11 @@ def _sign(
 def _new(
     scope: TenantScope, seq: int, kind: str, status: str, pct: int, b: SignedBundle,
     created_by: uuid.UUID | None, prev: uuid.UUID | None,
+    fleet: list[uuid.UUID] | None = None,
 ) -> RuleDeployment:  # fmt: skip
+    dep_id = uuid.uuid4()
     return RuleDeployment(
+        id=dep_id, fleet=None if fleet is None else [str(x) for x in cohort_order(dep_id, fleet)],
         org_id=scope.org_id, seq=seq, kind=kind, status=status, stage_percent=pct,
         manifest=b.manifest, signature=b.signature, bundle_sha256=b.bundle_sha256,
         rule_count=len(b.manifest["rules"]),
@@ -306,33 +320,150 @@ def _audit(
     )  # fmt: skip
 
 
-def _counts(db: Session, dep: RuleDeployment) -> tuple[int, int]:
-    """(applied, failed) over TRUSTED acks only: nodes that existed before the deployment was
-    staged (and, as every ack needs a pull, pulled it). Newer sensors may ack, but their acks are
-    only recorded: they never unlock promotion, never dilute the ratio, never block either."""
-    n = {
-        state: c
-        for state, c in db.execute(
-            select(DeploymentAck.state, func.count())
-            .select_from(DeploymentAck)
-            .join(Asset, Asset.id == DeploymentAck.asset_id)
-            .where(DeploymentAck.deployment_id == dep.id, Asset.created_at < dep.created_at)
-            .group_by(DeploymentAck.state)
+@dataclass(frozen=True)
+class Fleet:
+    """The trusted fleet frozen when the deployment was staged, in cohort order."""
+
+    order: list[uuid.UUID]
+    rank: dict[uuid.UUID, int]
+
+    def size(self, percent: int) -> int:
+        n = len(self.order)
+        return 0 if n == 0 else max(1, math.ceil(percent * n / 100))
+
+    def contains(self, node: uuid.UUID, percent: int) -> bool:
+        r = self.rank.get(node)
+        return r is not None and r < self.size(percent)
+
+
+class _FleetCache:
+    """Bounded LRU of parsed snapshots with single-flight builds (one parse per key under a
+    stampede). Entries are immutable per deployment, so the only invalidation is eviction."""
+
+    def __init__(self, cap: int = 128) -> None:
+        self.cap = cap
+        self.lru: OrderedDict[uuid.UUID, Fleet] = OrderedDict()
+        self.locks: dict[uuid.UUID, threading.Lock] = {}
+        self.guard = threading.Lock()
+        self.builds = 0
+
+    def get(self, dep: RuleDeployment) -> Fleet:
+        with self.guard:
+            hit = self.lru.get(dep.id)
+            if hit is not None:
+                self.lru.move_to_end(dep.id)
+                return hit
+            lock = self.locks.setdefault(dep.id, threading.Lock())
+        with lock:
+            with self.guard:
+                hit = self.lru.get(dep.id)
+            if hit is not None:
+                return hit
+            order = [uuid.UUID(x) for x in dep.fleet or []]
+            fleet = Fleet(order, {n: i for i, n in enumerate(order)})
+            self.builds += 1
+            with self.guard:
+                self.lru[dep.id] = fleet
+                while len(self.lru) > self.cap:
+                    self.locks.pop(self.lru.popitem(last=False)[0], None)
+            return fleet
+
+    def drop(self, dep_id: uuid.UUID) -> None:
+        with self.guard:
+            self.lru.pop(dep_id, None)
+            self.locks.pop(dep_id, None)
+
+
+_FLEETS = _FleetCache()
+MAX_FLEET = 20_000  # snapshot size cap: staging refuses above it
+
+
+def _trusted_fleet(db: Session, org_id: uuid.UUID, now: datetime, s: Settings) -> list[uuid.UUID]:
+    """THE trust predicate for a node: an active asset of the org that is at least
+    `rollout_min_node_age_seconds` old and has sent a real heartbeat (last_seen_at) by now.
+    Evaluated once, at staging; the result is frozen on the deployment. Ack-time adjustments
+    (deactivated, key rotated since staging) are in `_trusted_acks`."""
+    return list(
+        db.scalars(
+            select(Asset.id).where(
+                Asset.org_id == org_id,
+                Asset.is_active.is_(True),
+                Asset.created_at <= now - timedelta(seconds=s.rollout_min_node_age_seconds),
+                Asset.last_seen_at.is_not(None),
+                Asset.last_seen_at <= now,
+            )
         )
-    }
-    return n.get("applied", 0), n.get("failed", 0)
+    )
+
+
+@dataclass(frozen=True)
+class TrustedAcks:
+    applied: dict[uuid.UUID, datetime]  # node -> ack time
+    failed: set[uuid.UUID]
+
+
+def _trusted_acks(db: Session, dep: RuleDeployment) -> TrustedAcks:
+    """Acks that may drive a gate or a rollback: nodes frozen into the snapshot at staging that
+    are still active and whose key was not rotated since staging (a rotated key may be an
+    attacker's). Everyone else can still ack; it is only recorded."""
+    fleet = _FLEETS.get(dep)
+    rows = db.execute(
+        select(DeploymentAck.asset_id, DeploymentAck.state, DeploymentAck.created_at)
+        .join(Asset, Asset.id == DeploymentAck.asset_id)
+        .where(
+            DeploymentAck.deployment_id == dep.id,
+            Asset.is_active.is_(True),
+            or_(Asset.key_rotated_at.is_(None), Asset.key_rotated_at < dep.created_at),
+        )
+    )
+    out = TrustedAcks({}, set())
+    for asset_id, state, at in rows:
+        if asset_id in fleet.rank:
+            if state == "applied":
+                out.applied[asset_id] = at
+            else:
+                out.failed.add(asset_id)
+    return out
 
 
 def _failure_exceeded(db: Session, dep: RuleDeployment, s: Settings) -> bool:
     """Auto-rollback trigger: enough distinct failed nodes AND over the ratio of a sample, all
     counted over trusted acks (a freshly registered sensor key must not drive a rollback)."""
-    applied, failed = _counts(db, dep)
+    t = _trusted_acks(db, dep)
+    return failure_exceeded(len(t.applied), len(t.failed), s)
+
+
+def failure_exceeded(applied: int, failed: int, s: Settings) -> bool:
+    """Pure decision (ADR-005 simulation uses it): auto-rollback needs enough failed nodes, a
+    large enough sample and a failure ratio above the threshold."""
     total = applied + failed
     return (
         failed >= s.rollout_min_failed_nodes
         and total >= s.rollout_min_sample
         and failed > s.rollout_failure_ratio * total
     )
+
+
+def promotion_blocker(
+    applied: int, failed: int, cohort_size: int, s: Settings, newest_ack_age: float | None = None
+) -> str | None:
+    """Pure gate for promoting out of canary/rolling (not staged): a reason, or None if allowed.
+    `applied` counts only trusted applied acks of nodes in THIS stage's cohort (each pulled this
+    deployment); `failed` is every trusted failed ack. The soak time is a clock check in `promote`.
+    Needed acks: max(min_applied, ceil(min_ack_fraction * cohort)), capped at the cohort size."""
+    if failed:
+        return "A trusted node failed to apply this bundle: roll back"
+    if cohort_size < 1:
+        return "No trusted node is in this stage's cohort"
+    need = min(
+        cohort_size,
+        max(s.rollout_min_applied, math.ceil(s.rollout_min_ack_fraction * cohort_size)),
+    )
+    if applied < need:
+        return "Not enough nodes of this stage applied yet"
+    if newest_ack_age is not None and newest_ack_age < min(60, s.rollout_soak_seconds):
+        return "The newest applied ack is too recent"  # a failure may still be on its way
+    return None
 
 
 def _ai_starters(scope: TenantScope, rule_ids: Collection[uuid.UUID]) -> set[uuid.UUID | None]:
@@ -389,10 +520,27 @@ def _refuse_actor(scope: TenantScope, people: Collection[uuid.UUID | None]) -> N
     raise HTTPException(403, "Actor must not have created or authored/approved this deployment")
 
 
-def in_cohort(dep_id: uuid.UUID, node_id: uuid.UUID, percent: int) -> bool:
-    """Stable per (deployment, node): a node stays in once in as the percentage only grows."""
-    h = hashlib.sha256(f"{dep_id}|{node_id}".encode()).digest()
-    return int.from_bytes(h[:8], "big") % 100 < percent
+def cohort_order(dep_id: uuid.UUID, node_ids: Collection[uuid.UUID]) -> list[uuid.UUID]:
+    """Deterministic ranking of the fleet for one deployment (hash of deployment and node)."""
+    return sorted(node_ids, key=lambda n: hashlib.sha256(f"{dep_id}|{n}".encode()).digest())
+
+
+def cohort_prefix(order: list[uuid.UUID], percent: int) -> list[uuid.UUID]:
+    """The first max(1, ceil(percent% of N)) nodes: never empty on a non-empty fleet, and nested
+    (canary is a prefix of rolling, which is a prefix of everything)."""
+    if not order:
+        return []
+    return order[: max(1, math.ceil(percent * len(order) / 100))]
+
+
+def rank_cohort(
+    dep_id: uuid.UUID, node_ids: Collection[uuid.UUID], percent: int
+) -> list[uuid.UUID]:
+    return cohort_prefix(cohort_order(dep_id, node_ids), percent)
+
+
+def _in_cohort(dep: RuleDeployment, node: uuid.UUID) -> bool:
+    return _FLEETS.get(dep).contains(node, dep.stage_percent)
 
 
 # ------------------------------------------------------------------ rule selection
@@ -549,12 +697,27 @@ def create_deployment(
     if _one(scope, PENDING) is not None:
         raise HTTPException(409, "Another deployment is in progress")
     specs = _pinned_rules(scope, request, p, body.rule_ids)
+    s = _settings(request)
+    now = _now()
+    fleet = _trusted_fleet(scope.db, scope.org_id, now, s)
+    if len(fleet) > MAX_FLEET:
+        raise HTTPException(409, "Fleet too large to stage")
+    recent = scope.db.scalar(  # recorded only: a burst of new assets is visible in the audit trail
+        select(func.count()).select_from(Asset).where(
+            Asset.org_id == scope.org_id, Asset.created_at > now - timedelta(hours=24)
+        )
+    )
     serving = _one(scope, SERVING)
     seq = _next_seq(scope)
     bundle = _sign(scope, request, signer, seq, "rules", specs)
-    dep = _new(scope, seq, "rules", "staged", 0, bundle, p.user_id, serving.id if serving else None)
+    dep = _new(
+        scope, seq, "rules", "staged", 0, bundle, p.user_id, serving.id if serving else None, fleet
+    )
     _add(scope, dep)
-    _audit(scope, request, "deploy.create", p, dep, rules=len(specs))  # commits
+    _audit(
+        scope, request, "deploy.create", p, dep,
+        rules=len(specs), fleet=len(fleet), assets_created_24h=recent,
+    )  # commits
     return _detail(scope, dep.id)
 
 
@@ -606,11 +769,15 @@ def promote(
         raise HTTPException(409, "Bundle expires too soon: create a new deployment")
     _lkg_specs(scope, dep, "A rule was withdrawn or changed since signing: abort or roll back")
     if dep.status != "staged":
-        applied, failed = _counts(scope.db, dep)
-        if failed:
-            raise HTTPException(409, "A trusted node failed to apply this bundle: roll back")
-        if applied < s.rollout_min_applied:
-            raise HTTPException(409, "Not enough nodes applied this stage yet")
+        fleet = _FLEETS.get(dep)
+        size = fleet.size(dep.stage_percent)  # the stage being left
+        t = _trusted_acks(scope.db, dep)
+        mine = [at for n, at in t.applied.items() if fleet.rank[n] < size]
+        newest = max(mine, default=None)
+        age = None if newest is None else (_now() - _aware(newest)).total_seconds()
+        blocker = promotion_blocker(len(mine), len(t.failed), size, s, age)
+        if blocker:
+            raise HTTPException(409, blocker)
         if _now() - _aware(dep.updated_at) < timedelta(seconds=s.rollout_soak_seconds):
             raise HTTPException(409, "Soak time of this stage has not elapsed")
     to, pct = steps[dep.status]
@@ -620,7 +787,10 @@ def promote(
             raise _conflict(scope, "Serving deployment changed: roll back or create a new one")
         if serving is not None and not _cas(scope, serving, SERVING, "superseded"):
             raise _conflict(scope)
-    if not _cas(scope, dep, (dep.status,), to, stage_percent=pct, promoted_by=p.user_id):
+    if not _cas(
+        scope, dep, (dep.status,), to, fail_version=dep.fail_version,
+        stage_percent=pct, promoted_by=p.user_id,
+    ):
         raise _conflict(scope)
     _audit(scope, request, "deploy.promote", p, dep, to_status=to, to_percent=pct)  # commits
     return _detail(scope, dep.id)
@@ -856,7 +1026,7 @@ def current_bundle(
     )
     serving = next((r for r in rows if r.status in SERVING), None)
     flight = next((r for r in rows if r.status in IN_FLIGHT), None)
-    in_flight = flight and in_cohort(flight.id, sensor.asset_id, flight.stage_percent)
+    in_flight = flight and _in_cohort(flight, sensor.asset_id)
     chosen = flight if in_flight else serving
     if chosen is None:
         return AgentBundle(status="none")
@@ -941,7 +1111,7 @@ def ack(
     if dep is None:
         raise HTTPException(404, "Deployment not found")
     if dep.status not in NODE_VISIBLE or (
-        dep.status in IN_FLIGHT and not in_cohort(dep.id, sensor.asset_id, dep.stage_percent)
+        dep.status in IN_FLIGHT and not _in_cohort(dep, sensor.asset_id)
     ):
         raise HTTPException(409, "Deployment was not served to this node")
     pulled = db.scalar(
@@ -971,6 +1141,13 @@ def ack(
         if prior != body.state:
             raise HTTPException(409, "Conflicting acknowledgement")
         return AckOut(status="duplicate")
+    if body.state == "failed":  # invalidates a promote that read the counts before this ack
+        db.execute(
+            update(RuleDeployment)
+            .where(RuleDeployment.id == dep.id)
+            .values(fail_version=RuleDeployment.fail_version + 1)
+            .execution_options(synchronize_session=False)
+        )
     db.commit()
     if body.state == "failed" and dep.status in IN_FLIGHT:
         _auto_rollback(request, db, sensor.org_id, dep.id)

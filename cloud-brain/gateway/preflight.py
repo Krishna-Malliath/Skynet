@@ -23,6 +23,8 @@ def problems(settings: Settings, app: Any = None) -> list[str]:
         out.append("jwt_secret_weak")
     if settings.rule_signing_key is None:
         out.append("rule_signing_key_missing")
+    if settings.rollout_soak_seconds < 60:
+        out.append("rollout_soak_too_low")
     if bool(settings.trusted_proxies) != (settings.trusted_proxy_hops > 0):
         out.append("trusted_proxy_config_inconsistent")  # hops without CIDRs, or CIDRs unused
     if app is not None and (app.docs_url or app.redoc_url or app.openapi_url):

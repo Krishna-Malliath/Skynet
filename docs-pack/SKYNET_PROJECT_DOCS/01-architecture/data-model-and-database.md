@@ -48,9 +48,9 @@ The source calls for indexes on IOC type/value, confidence, severity and last-se
 
 ## 6. Schema review issues to resolve
 
-1. `organizations.api_key` is shown as a value while the security section says API keys should be stored as SHA-256 hashes. Store a verifier/hash and display prefix; do not persist recoverable raw keys.
-2. `assets.sensor_key` is shown as a unique raw value while security guidance says sensor keys are hashed and rotatable.
-3. Source roles differ between the users table comment (`admin`, `operator`, `viewer`) and RBAC matrix (`super_admin`, `org_admin`, `security_operator`, `analyst`, `viewer`, `sensor`).
+1. `organizations.api_key` is shown as a value in the source; the design (ADR-004) is a `api_key_hash` (SHA-256 of a random key) plus a short `api_key_prefix` for display. The implementation has no organization API key column yet. Never persist a recoverable raw key.
+2. `assets.sensor_key` in the source is raw; the implemented and decided design (ADR-004) is `assets.sensor_key_hash` (SHA-256, unique, 64 hex chars), the key shown once at creation, and admin-only rotation via `POST /assets/{id}/rotate-key`.
+3. Source roles differ between the users table comment (`admin`, `operator`, `viewer`) and RBAC matrix (`super_admin`, `org_admin`, `security_operator`, `analyst`, `viewer`, `sensor`). Decided in ADR-003: keep admin/operator/viewer (= org_admin/analyst/viewer), sensor is a key not a role, `super_admin` is CLI only.
 4. `users.email` global uniqueness may not match organization membership requirements.
 5. `references` is a potentially problematic SQL identifier and should be reviewed/renamed in migration design.
 6. Define tenant behavior for global rules (`org_id IS NULL`) and who may publish them.

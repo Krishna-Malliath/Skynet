@@ -1,14 +1,15 @@
 import json
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from gateway.auth import Principal, TenantScope, audit, get_scope, require_role
+from gateway.auth import Principal, TenantScope, _limiter, audit, get_scope, require_role
 from gateway.models import Asset
 from gateway.security import hash_sensor_key, new_sensor_key
+from gateway.settings import Settings
 
 router = APIRouter(prefix="/assets", tags=["assets"])
 _writer = Depends(require_role("admin", "operator"))
@@ -82,9 +83,11 @@ def _get_or_404(scope: TenantScope, asset_id: uuid.UUID) -> Asset:
 def create_asset(
     body: AssetIn,
     request: Request,
+    response: Response,
     p: Principal = _key_minter,
     scope: TenantScope = Depends(get_scope),
 ) -> AssetCreated:
+    response.headers["Cache-Control"] = "no-store"  # the response carries the one-time key
     key = new_sensor_key()
     asset = Asset(org_id=p.org_id, sensor_key_hash=hash_sensor_key(key), **body.model_dump())
     scope.db.add(asset)
@@ -122,3 +125,37 @@ def patch_asset(
         resource_type="asset", resource_id=asset.id, meta={"fields": sorted(changes)},
     )
     return asset
+
+
+@router.post("/{asset_id}/rotate-key", response_model=AssetCreated)
+def rotate_key(
+    asset_id: uuid.UUID,
+    request: Request,
+    response: Response,
+    p: Principal = _key_minter,
+    scope: TenantScope = Depends(get_scope),
+) -> AssetCreated:
+    """ADR-004: replace the sensor key. The old hash is overwritten in the same transaction, so the
+    old key stops working at once. The new key is returned only here, never stored in plaintext."""
+    s: Settings = request.app.state.settings
+    d = _limiter(request).hit(f"rl:assets:rotate:{p.user_id}", s.rate_deploy_write_per_minute, 60)
+    if not d.allowed:  # no audit row: volume
+        raise HTTPException(
+            429, "Too many requests", headers={"Retry-After": str(d.retry_after)}
+        )
+    # Row lock: two concurrent rotations serialize, so the returned key is the stored one.
+    asset: Asset | None = scope.db.scalars(
+        scope.select(Asset).where(Asset.id == asset_id).with_for_update()
+    ).first()
+    if asset is None:
+        raise HTTPException(404, "Asset not found")
+    response.headers["Cache-Control"] = "no-store"
+    key = new_sensor_key()
+    old_fp, new_hash = asset.sensor_key_hash[:8], hash_sensor_key(key)
+    asset.sensor_key_hash = new_hash
+    asset.key_rotated_at = datetime.now(UTC)  # acks of this node stop counting for open rollouts
+    audit(
+        scope.db, request, "asset.rotate_key", p, resource_type="asset", resource_id=asset.id,
+        meta={"old_fp": old_fp, "new_fp": new_hash[:8], "was_active": asset.is_active},
+    )  # fingerprints are hash prefixes, never key material
+    return AssetCreated(**AssetOut.model_validate(asset).model_dump(), sensor_key=key)

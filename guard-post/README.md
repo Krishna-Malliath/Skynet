@@ -74,7 +74,7 @@ Trusted: the operator's config, the pinned public keys, the local validate/reloa
 
 ## Deferred / not done
 
-- R-01..R-08 are unresolved (see cloud-brain README): do not point this at real customer servers yet. R-01 (how the WAF loads/inspects rules) and R-05 (uncalibrated node limits) matter most here.
+- R-01..R-08: decisions are recorded in `docs/adr/` (owner sign-off pending; R-01 awaits WAF prototype CI proof; R-06 deferred), but none is verified or closed (see cloud-brain README): do not point this at real customer servers yet. R-01 (how the WAF loads/inspects rules) and R-05 (uncalibrated node limits) matter most here.
 - Not built: Android agent, auto-update, `dns_block` application, per-org extra protected domains (the agent validates with the built-in protected set only, so for `dns_block` it is LOOSER than the cloud; harmless today because `dns_block` is not applied, but fix before it is), systemd unit/installer (R-15), key rotation (trusted_keys may list several key ids), heartbeat/event upload.
 - Deferred supply-chain hardening: GitHub Actions SHA pinning and a hashed lockfile (`pip --require-hashes`). `.github/dependabot.yml` (pip for both packages, github-actions) is in place.
 - Unverified: behaviour against a real Apache/nginx ModSecurity, POSIX permission and directory-fsync paths (developed and tested on Windows; CI runs Linux).

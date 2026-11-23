@@ -81,7 +81,12 @@ class Settings(BaseSettings):
     killswitch_cooldown_hours: int = Field(default=24, ge=0, le=720)  # trigger may self-release
     rollout_min_remaining_hours: int = Field(default=24, ge=1, le=720)  # promote needs this left
     rollout_min_applied: int = Field(default=1, ge=1, le=1000)  # distinct applied acks per stage
-    rollout_soak_seconds: int = Field(default=0, ge=0, le=604_800)  # min time in a stage
+    # min time in a stage; 0 only for tests (ADR-005)
+    rollout_soak_seconds: int = Field(default=300, ge=0, le=604_800)
+    # a node counts for rollout gates only if its asset is this old and has sent a heartbeat
+    rollout_min_node_age_seconds: int = Field(default=3600, ge=0, le=2_592_000)
+    # share of the stage cohort that must have applied before promotion (ADR-005)
+    rollout_min_ack_fraction: float = Field(default=0.5, gt=0, le=1, allow_inf_nan=False)
     rollout_min_failed_nodes: int = Field(default=2, ge=1, le=1000)  # auto-rollback floor
     rate_deploy_write_per_minute: int = Field(default=20, ge=1, le=6000)  # per admin
     rate_sensor_deploy_per_minute: int = Field(default=12, ge=1, le=600)  # per node: pull + ack

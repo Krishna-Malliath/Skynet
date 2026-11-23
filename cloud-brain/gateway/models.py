@@ -132,6 +132,7 @@ class Asset(Base):
     hostname: Mapped[str | None] = mapped_column(String(255))
     # Only a hash is stored (R-04 in risks doc); the raw key is shown once at creation.
     sensor_key_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    key_rotated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     agent_version: Mapped[str | None] = mapped_column(String(64))  # from sensor heartbeat
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
@@ -519,6 +520,10 @@ class RuleDeployment(Base):
     previous_active_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid, ForeignKey("rule_deployments.id", ondelete="SET NULL")
     )
+    # Trusted fleet frozen at staging (asset ids in cohort order); NULL for rollback/killswitch.
+    fleet: Mapped[list[str] | None] = mapped_column(JSON)
+    # Bumped by every failed ack; promote only succeeds if it is unchanged since it read the gate.
+    fail_version: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
 
 
 class DeploymentAck(Base):

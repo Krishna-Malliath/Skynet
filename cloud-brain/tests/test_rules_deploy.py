@@ -27,6 +27,7 @@ from test_rules_api import (
     pin,
 )
 
+import gateway.rules.deploy as deploy_mod
 from gateway.auth import TenantScope
 from gateway.models import (
     Asset,
@@ -40,7 +41,7 @@ from gateway.models import (
 )
 from gateway.ratelimit import RateLimitUnavailable
 from gateway.rules.bundle import NODE_LIMITS, BundleError, Ed25519Signer, verify_bundle
-from gateway.rules.deploy import _cas, in_cohort
+from gateway.rules.deploy import PENDING, _cas, rank_cohort
 from gateway.security import hash_password
 from gateway.settings import Settings
 
@@ -58,6 +59,8 @@ LOOSE = {
     "rate_deploy_write_per_minute": 1000, "rate_sensor_deploy_per_minute": 600,
     "rate_sensor_fail_per_minute": 1000, "rollout_canary_percent": 50,
     "rollout_second_percent": 75, "rollout_min_sample": 2,
+    "rollout_soak_seconds": 0, "rollout_min_ack_fraction": 0.01,  # old behaviour: 1 ack, no soak
+    "rollout_min_node_age_seconds": 0,
 }  # fmt: skip
 
 
@@ -81,6 +84,8 @@ def dw(db_url: str) -> Iterator[World]:
         _users(w)
         yield w
         _TOKENS.clear()
+        _POOL.clear()
+        _USED.clear()
 
 
 @pytest.fixture
@@ -89,6 +94,8 @@ def nokey(db_url: str) -> Iterator[World]:
         _users(w)
         yield w
         _TOKENS.clear()
+        _POOL.clear()
+        _USED.clear()
 
 
 def org_id(w: World, slug: str = "org-a") -> uuid.UUID:
@@ -145,6 +152,10 @@ def get_dep(w: World, dep: dict[str, Any]) -> dict[str, Any]:
     return body
 
 
+_POOL: dict[uuid.UUID, dict[str, str]] = {}  # nodes made by node(), reused by node_where
+_USED: set[uuid.UUID] = set()
+
+
 def node(
     w: World, email: str = ADMIN, name: str = "n", old: bool = True
 ) -> tuple[uuid.UUID, dict[str, str]]:
@@ -152,12 +163,16 @@ def node(
     r = call(w, email, "POST", "/assets", {"name": name, "asset_type": "website"})
     assert r.status_code == 201, r.text
     nid = uuid.UUID(r.json()["id"])
+    _POOL[nid] = {"X-SKYNET-Sensor-Key": r.json()["sensor_key"]}
     if old:
         with w.db() as db:
             db.execute(
                 update(Asset)
                 .where(Asset.id == nid)
-                .values(created_at=datetime(2020, 1, 1, tzinfo=UTC))
+                .values(
+                    created_at=datetime(2020, 1, 1, tzinfo=UTC),
+                    last_seen_at=datetime(2020, 1, 2, tzinfo=UTC),  # a real heartbeat long ago
+                )
             )
             db.commit()
     return nid, {"X-SKYNET-Sensor-Key": r.json()["sensor_key"]}
@@ -170,13 +185,38 @@ def served(w: World, dep: dict[str, Any], inside: bool = True) -> dict[str, str]
     return h
 
 
+def in_cohort(w: World, dep: dict[str, Any], nid: uuid.UUID) -> bool:
+    """Is the node in the deployment's current cohort (frozen fleet snapshot, rank based)?"""
+    with w.db() as db:
+        d = db.get(RuleDeployment, uuid.UUID(dep["id"]))
+        assert d is not None and d.fleet is not None
+        return nid in rank_cohort(d.id, [uuid.UUID(x) for x in d.fleet], dep["stage_percent"])
+
+
+def resnapshot(w: World) -> None:
+    """Test helper: pretend the fleet existed before staging by re-freezing the snapshot of the
+    pending deployment from the nodes that exist now (production never edits a snapshot)."""
+    with w.db() as db:
+        for d in db.scalars(select(RuleDeployment).where(RuleDeployment.status.in_(PENDING))):
+            ids = deploy_mod._trusted_fleet(db, d.org_id, datetime.now(UTC), w.settings)
+            d.fleet = [str(x) for x in deploy_mod.cohort_order(d.id, ids)]
+            deploy_mod._FLEETS.drop(d.id)
+        db.commit()
+
+
 def node_where(
     w: World, dep: dict[str, Any], inside: bool
 ) -> tuple[uuid.UUID, dict[str, str]]:
-    for _ in range(40):
-        nid, hdr = node(w)
-        if in_cohort(uuid.UUID(dep["id"]), nid, dep["stage_percent"]) == inside:
-            return nid, hdr
+    # The cohort is a rank over the whole fleet, so growing the fleet moves nodes in and out:
+    # create nodes in batches and hand out each pooled node at most once.
+    for _ in range(8):
+        for nid, hdr in _POOL.items():
+            if nid not in _USED and in_cohort(w, dep, nid) == inside:
+                _USED.add(nid)
+                return nid, hdr
+        for _ in range(16):
+            node(w)
+        resnapshot(w)
     raise AssertionError("no node found")
 
 
@@ -333,15 +373,18 @@ def test_roles_and_cross_tenant_are_404_or_403(dw: World) -> None:
 # ---------------------------------------------------------------- cohorts
 
 
-def test_cohort_is_deterministic_and_monotonic() -> None:
+def test_cohort_is_rank_based_nested_and_never_empty() -> None:
     dep = uuid.uuid4()
-    nodes = [uuid.uuid4() for _ in range(2000)]
-    at = {p: {n for n in nodes if in_cohort(dep, n, p)} for p in (0, 5, 25, 100)}
-    assert at[0] == set() and at[100] == set(nodes)
-    assert at[5] <= at[25] and 40 < len(at[5]) < 180 and 400 < len(at[25]) < 600
-    assert at[25] == {n for n in nodes if in_cohort(dep, n, 25)}  # stable
-    other = {n for n in nodes if in_cohort(uuid.uuid4(), n, 25)}
-    assert other != at[25]  # a different deployment picks different canaries
+    for n in (1, 2, 5, 20, 100, 1000):
+        nodes = [uuid.uuid4() for _ in range(n)]
+        at = {p: rank_cohort(dep, nodes, p) for p in (5, 25, 100)}
+        assert len(at[5]) == max(1, -(-5 * n // 100)) and len(at[25]) == max(1, -(-25 * n // 100))
+        assert set(at[100]) == set(nodes)
+        assert at[5] == at[25][: len(at[5])] == at[100][: len(at[5])]  # nested prefixes
+        assert at[25] == rank_cohort(dep, list(reversed(nodes)), 25)  # order of input irrelevant
+    assert rank_cohort(dep, [], 5) == []
+    nodes = [uuid.uuid4() for _ in range(100)]
+    assert rank_cohort(dep, nodes, 25) != rank_cohort(uuid.uuid4(), nodes, 25)  # per deployment
 
 
 def test_in_flight_bundle_only_reaches_the_cohort(dw: World) -> None:
@@ -481,6 +524,8 @@ def test_failures_below_ratio_do_not_roll_back(dw: World) -> None:
     a, b = approved(dw), approved(dw)
     go_live(dw, [a])
     second = promote(dw, stage(dw, [a, b])).json()
+    for _ in range(16):
+        node(dw)  # a fixed fleet first: growing it later would move nodes out of the cohort
     hdrs = [served(dw, second) for _ in range(6)]
     for h in hdrs[:5]:
         assert ack(dw, h, 2).status_code == 200
@@ -511,22 +556,15 @@ def test_untrusted_acks_neither_unlock_nor_block_promotion(dw: World) -> None:
     a, b = approved(dw), approved(dw)
     go_live(dw, [a])
     second = promote(dw, stage(dw, [a, b])).json()
-    fresh: list[dict[str, str]] = []
-    while len(fresh) < 3:  # registered AFTER the deployment was staged
-        nid, h = node(dw, old=False)
-        if in_cohort(uuid.UUID(second["id"]), nid, second["stage_percent"]):
-            assert pull(dw, h).json()["status"] == "bundle"
-            fresh.append(h)
-    assert ack(dw, fresh[0], 2).status_code == 200  # applied, untrusted
-    assert promote(dw, second).status_code == 409  # does not unlock promotion
-    for h in fresh[1:]:
-        assert ack(dw, h, 2, "failed", "apply_failed").status_code == 200
-    assert get_dep(dw, second)["status"] == "canary" and get_dep(dw, second)["failed"] == 2
+    # sensors registered AFTER staging are outside every cohort: they get the serving bundle
+    # and cannot ack the in-flight one
+    for _ in range(3):
+        _, h = node(dw, old=False)
+        assert pull(dw, h).json()["seq"] == 1
+        assert ack(dw, h, 2, "failed", "apply_failed").status_code in (404, 409)
+    assert promote(dw, second).status_code == 409  # no trusted ack: not unlocked
+    assert get_dep(dw, second)["status"] == "canary" and get_dep(dw, second)["failed"] == 0
     assert statuses(dw) == {1: "active", 2: "canary"}  # no rollback
-    settle(dw, second)  # one trusted applied ack: promotion works despite the untrusted failures
-    assert promote(dw, second).status_code == 200
-    acts = [x.action for x in dw.rows(select(AuditLog))]
-    assert "deploy.auto_rollback" not in acts and acts.count("deploy.ack_failed") == 2
 
 
 def test_ack_uniqueness_validation_and_tenant_isolation(dw: World) -> None:
@@ -671,6 +709,8 @@ def test_rate_limits_apply_to_admins_and_nodes(db_url: str) -> None:
         codes = [call(w, ADMIN, "POST", url).status_code for _ in range(3)]
         assert codes == [409, 409, 429]
         _TOKENS.clear()
+        _POOL.clear()
+        _USED.clear()
 
 
 # ---------------------------------------------------------------- settings
@@ -983,3 +1023,211 @@ def test_aborted_rollback_needs_no_pending_and_the_newest_served(dw: World) -> N
     old = call(dw, ADMIN, "POST", f"/deployments/{second['id']}/rollback")
     assert old.status_code == 409 and "newer" in old.json()["detail"]
     assert call(dw, ADMIN, "POST", f"/deployments/{third['id']}/rollback").status_code == 201
+
+
+def test_promotion_needs_a_share_of_the_stage_cohort_and_default_soak(dw: World) -> None:
+    dw.settings.rollout_min_ack_fraction = 1.0  # every cohort node must have applied
+    dep = promote(dw, stage(dw, [approved(dw)])).json()
+    for _ in range(8):
+        node(dw)  # a fleet of 8 trusted nodes: the 50% canary has 4 nodes
+    resnapshot(dw)
+    h = [served(dw, dep) for _ in range(4)]
+    for x in h[:3]:
+        assert ack(dw, x, dep["seq"]).status_code == 200
+    assert promote(dw, dep).status_code == 409  # 3 of 4: acks of the stage are not enough
+    assert ack(dw, h[3], dep["seq"]).status_code == 200
+    assert promote(dw, dep).status_code == 200
+
+
+def test_rolling_to_active_cannot_ride_on_canary_acks(dw: World) -> None:
+    dw.settings.rollout_min_ack_fraction = 1.0
+    for _ in range(8):
+        node(dw)
+    dep = promote(dw, stage(dw, [approved(dw)])).json()
+    for _ in range(4):
+        assert ack(dw, served(dw, dep), dep["seq"]).status_code == 200
+    rolling = promote(dw, dep).json()  # 75% of 8 = 6 nodes; only the 4 canary acks exist
+    assert rolling["status"] == "rolling"
+    assert promote(dw, rolling).status_code == 409
+
+
+def test_soak_default_is_not_zero() -> None:
+    from gateway.settings import Settings
+
+    assert Settings.model_fields["rollout_soak_seconds"].default == 300
+    assert Settings.model_fields["rollout_min_ack_fraction"].default == 0.5
+
+
+# ---------------------------------------------------------------- trust (ADR-005 review)
+
+
+def _set_asset(w: World, nid: uuid.UUID, **vals: Any) -> None:
+    with w.db() as db:
+        db.execute(update(Asset).where(Asset.id == nid).values(**vals))
+        db.commit()
+
+
+def _fleet_of(w: World, dep: dict[str, Any]) -> list[str]:
+    with w.db() as db:
+        d = db.get(RuleDeployment, uuid.UUID(dep["id"]))
+        assert d is not None and d.fleet is not None
+        return list(d.fleet)
+
+
+Nodes = list[tuple[uuid.UUID, dict[str, str]]]
+
+
+def _canary(w: World, n: int = 8) -> tuple[dict[str, Any], Nodes]:
+    """n established nodes, a live deployment, then a canary one (50% of n); two cohort nodes."""
+    for _ in range(n):
+        node(w)
+    go_live(w, [approved(w)])
+    dep = promote(w, stage(w, [approved(w)])).json()
+    _USED.clear()  # nodes used for the previous deployment are fresh for this one
+    return dep, [node_where(w, dep, True) for _ in range(2)]
+
+
+def test_young_or_silent_nodes_never_enter_the_fleet(dw: World) -> None:
+    dw.settings.rollout_min_node_age_seconds = 3600
+    old, _ = node(dw)
+    young, _ = node(dw)
+    silent, _ = node(dw)
+    now = datetime.now(UTC)
+    _set_asset(dw, young, created_at=now - timedelta(minutes=5), last_seen_at=now)  # late
+    _set_asset(dw, silent, last_seen_at=None)  # old, but never sent a heartbeat
+    go_live(dw, [approved(dw)])
+    second = stage(dw, [approved(dw)])
+    fleet = _fleet_of(dw, second)
+    assert str(old) in fleet and str(young) not in fleet and str(silent) not in fleet
+    promote(dw, second)
+    for nid in (young, silent):  # they are served the live bundle and their acks are refused
+        h = _POOL[nid]
+        assert pull(dw, h).json()["seq"] == 1
+        assert ack(dw, h, 2).status_code == 409
+    assert promote(dw, get_dep(dw, second)).status_code == 409  # nobody trusted has applied
+
+
+def test_acks_of_a_rotated_key_do_not_count(dw: World) -> None:
+    dep, nodes = _canary(dw)
+    (x, hx), (y, hy) = nodes
+    for h in (hx, hy):
+        assert pull(dw, h).json()["status"] == "bundle"
+    assert ack(dw, hx, dep["seq"]).status_code == 200
+    assert call(dw, ADMIN, "POST", f"/assets/{x}/rotate-key").status_code == 200
+    assert promote(dw, dep).status_code == 409  # the only applied ack came from a rotated key
+    assert ack(dw, hy, dep["seq"]).status_code == 200
+    assert promote(dw, dep).status_code == 200
+
+
+def test_failed_ack_of_a_rotated_key_cannot_block_or_roll_back(dw: World) -> None:
+    dep, nodes = _canary(dw)
+    (x, hx), (y, hy) = nodes
+    for h in (hx, hy):
+        assert pull(dw, h).json()["status"] == "bundle"
+    assert ack(dw, hx, dep["seq"], "failed", "apply_failed").status_code == 200
+    assert call(dw, ADMIN, "POST", f"/assets/{x}/rotate-key").status_code == 200
+    assert ack(dw, hy, dep["seq"]).status_code == 200
+    assert promote(dw, dep).status_code == 200  # the failure is untrusted: it blocks nothing
+
+
+def test_cohort_is_frozen_at_staging(dw: World) -> None:
+    dep, nodes = _canary(dw)
+    before = _fleet_of(dw, dep)
+    (x, hx), (y, hy) = nodes
+    assert pull(dw, hx).json()["status"] == "bundle"
+    assert ack(dw, hx, dep["seq"]).status_code == 200
+    # later: a cohort node is deactivated and a brand new established-looking node appears
+    assert call(dw, ADMIN, "PATCH", f"/assets/{x}", {"is_active": False}).status_code == 200
+    late, hl = node(dw)
+    assert _fleet_of(dw, dep) == before and str(late) not in before
+    assert pull(dw, hl).json()["seq"] == 1  # not in any cohort of the staged deployment
+    assert pull(dw, hy).json()["seq"] == dep["seq"]  # the other cohort node is unaffected
+    assert promote(dw, dep).status_code == 409  # x is deactivated: its applied ack is ignored
+    assert ack(dw, hy, dep["seq"]).status_code == 200
+    assert promote(dw, dep).status_code == 200
+
+
+def test_fleet_cap_refuses_staging(dw: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    for _ in range(3):
+        node(dw)
+    monkeypatch.setattr(deploy_mod, "MAX_FLEET", 2)
+    r = deploy(dw, [approved(dw)])
+    assert r.status_code == 409 and r.json()["detail"] == "Fleet too large to stage"
+    assert statuses(dw) == {}
+
+
+def test_promote_loses_a_race_with_a_failed_ack(
+    dw: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dep, nodes = _canary(dw)
+    (x, hx), (y, hy) = nodes
+    for h in (hx, hy):
+        assert pull(dw, h).json()["status"] == "bundle"
+    assert ack(dw, hx, dep["seq"]).status_code == 200
+    real = deploy_mod.promotion_blocker
+
+    def interleaved(*a: Any, **k: Any) -> str | None:
+        out = real(*a, **k)  # the gate says "go" ...
+        assert ack(dw, hy, dep["seq"], "failed", "apply_failed").status_code == 200  # ... then this
+        return out
+
+    monkeypatch.setattr(deploy_mod, "promotion_blocker", interleaved)
+    assert promote(dw, dep).status_code == 409
+    assert get_dep(dw, dep)["status"] == "canary"
+    monkeypatch.setattr(deploy_mod, "promotion_blocker", real)
+    r = promote(dw, dep)
+    assert r.status_code == 409 and "failed" in r.json()["detail"]
+
+
+def test_newest_ack_must_have_aged(dw: World) -> None:
+    dep, nodes = _canary(dw)
+    dw.settings.rollout_soak_seconds = 60
+    (x, hx), _ = nodes
+    assert pull(dw, hx).json()["status"] == "bundle"
+    assert ack(dw, hx, dep["seq"]).status_code == 200
+    with dw.db() as db:  # the stage is old enough, the ack is not
+        db.execute(
+            update(RuleDeployment)
+            .where(RuleDeployment.id == uuid.UUID(dep["id"]))
+            .values(updated_at=datetime.now(UTC) - timedelta(hours=2))
+        )
+        db.commit()
+    r = promote(dw, dep)
+    assert r.status_code == 409 and "too recent" in r.json()["detail"]
+    with dw.db() as db:
+        db.execute(
+            update(DeploymentAck).values(created_at=datetime.now(UTC) - timedelta(minutes=5))
+        )
+        db.commit()
+    assert promote(dw, dep).status_code == 200
+
+
+def test_fleet_cache_single_flight_lru_and_eviction(dw: World) -> None:
+    import threading
+    from types import SimpleNamespace
+
+    cache = deploy_mod._FleetCache(cap=3)
+    ids = [str(uuid.uuid4()) for _ in range(50)]
+    dep: Any = SimpleNamespace(id=uuid.uuid4(), fleet=ids)
+    got: list[Any] = []
+    ts = [threading.Thread(target=lambda: got.append(cache.get(dep))) for _ in range(16)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    assert cache.builds == 1 and all(g is got[0] for g in got)  # one parse under a stampede
+    assert got[0].contains(uuid.UUID(ids[0]), 5) is not None
+    for _ in range(5):
+        cache.get(SimpleNamespace(id=uuid.uuid4(), fleet=ids))  # type: ignore[arg-type]
+    assert len(cache.lru) == 3 and dep.id not in cache.lru and len(cache.locks) == 3
+    cache.drop(next(iter(cache.lru)))
+    assert len(cache.lru) == 2
+    # a deployment that reached a terminal status leaves the shared cache
+    for _ in range(4):
+        node(dw)
+    d = stage(dw, [approved(dw)])
+    assert promote(dw, d).status_code == 200
+    settle(dw, d)
+    assert uuid.UUID(d["id"]) in deploy_mod._FLEETS.lru  # canary: cached
+    assert promote(dw, d, n=2).status_code == 200  # rolling, then active
+    assert uuid.UUID(d["id"]) not in deploy_mod._FLEETS.lru  # serving: evicted

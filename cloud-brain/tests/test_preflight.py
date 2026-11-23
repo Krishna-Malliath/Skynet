@@ -44,6 +44,8 @@ def test_good_prod_passes_and_app_boots() -> None:
             "trusted_proxy_config_inconsistent",
         ),
         ({"database_url": "sqlite:///x.db"}, "database_url_sqlite"),
+        ({"rollout_soak_seconds": 0}, "rollout_soak_too_low"),
+        ({"rollout_soak_seconds": 59}, "rollout_soak_too_low"),
         ({"redis_url": "redis://:Rp7qLm2Zx9Vb4Nc8Kd3Wt6Yh@redis:6379/0"}, "redis_not_tls"),
         ({"redis_url": "rediss://:short@redis:6379/0"}, "redis_password_short"),
         ({"database_url": "postgresql+psycopg://u:p@db/x"}, "database_sslmode_weak"),

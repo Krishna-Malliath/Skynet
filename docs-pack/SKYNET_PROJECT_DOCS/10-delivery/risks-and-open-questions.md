@@ -23,6 +23,21 @@
 | R-15 | Production installer uses curl-to-shell example | Supply-chain and customer-host risk | Signed installer/package and dry-run design |
 | R-16 | Multi-tenant global identity semantics unclear | User uniqueness and membership constraints | Decide single-org vs multi-org identity |
 
+### Status of R-01 to R-08 (decisions recorded in `docs/adr/`)
+
+"Decided, owner sign-off pending" is NOT "verified". Nothing below is closed until the owner signs off and the listed evidence exists.
+
+| ID | ADR | Status | Evidence / what is still open |
+|---|---|---|---|
+| R-01 | ADR-001 | Accepted (owner sign-off pending); prototype proof: see CI | Not resolved until the WAF prototype CI job proves the boundary |
+| R-02 | ADR-002 | Decided, sign-off pending | Single SKYNET-issued JWT authority. Refresh tokens NOT built |
+| R-03 | ADR-003 | Decided, sign-off pending | admin/operator/viewer mapped to org_admin/analyst/viewer; `super_admin` only via CLI. Route/role matrix test exists |
+| R-04 | ADR-004 | Decided, partly implemented | Sensor keys hashed; `rotate-key` endpoint and schema test exist. Org API keys, JWT/MFA/signing key rotation not built |
+| R-05 | ADR-005 | Decided, thresholds uncalibrated | No auto-deploy of new rules; synthetic simulation exists (not production evidence); small-fleet canary and cumulative-ack gaps fixed (rank cohorts over a frozen trusted fleet, stage-specific acks, soak 300 s, key-rotation and node-age trust rules); calibration open; admin-registered fake nodes are a residual risk |
+| R-06 | ADR-006 | Deferred by decision (owner sign-off required) | Android VPN engine descoped from v1; no protection claims allowed |
+| R-07 | ADR-007 | Decided (definition only) | No host/SNI field in events, so no coverage metric or number yet; no coverage claims |
+| R-08 | ADR-008 | Decided, sign-off pending | Redis Streams only, Celery not adopted; nothing built (ingestion is synchronous) |
+
 ## 2. Source contradictions or gaps
 
 - The database example uses `admin`, `operator`, `viewer`; the security matrix uses `super_admin`, `org_admin`, `security_operator`, `analyst`, `viewer`, `sensor`.
@@ -35,7 +50,7 @@
 
 ## 3. Release-blocking decisions
 
-Resolve at minimum R-01 through R-08 before building production rule deployment and customer VPN protection. Resolve R-09 through R-16 before scaling the product or making formal commercial/security claims.
+Resolve (verified, signed off) at minimum R-01 through R-08 before building production rule deployment and customer VPN protection. Resolve R-09 through R-16 before scaling the product or making formal commercial/security claims.
 
 ## 4. Risk treatment fields
 

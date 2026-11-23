@@ -54,11 +54,16 @@ ModSecurity cannot express. They are not the default.
   traffic keeps getting 200 after a deliberately failed reload).
 - **Engine in a protecting state:** `SecRuleEngine On`, rules deny with an explicit `status:403`.
   Request bodies over the limit are rejected (`SecRequestBodyLimitAction Reject`), not skipped.
-- **Regex engine error (match limit hit):** ModSecurity v3 is expected to treat the rule as not matching and log it (to be confirmed by the prototype run);
-  that is effectively fail-open for that single rule on that single oversized/hostile input, in
-  exchange for the worker not hanging. Accepted, and mitigated by body-size limits and by CRS and
-  `@detectSQLi` rules, which do not share that regex. Revisit if match-limit events show up in the
-  audit log in production.
+- **Regex engine error (match limit hit): fail-open, by finding.** The CI prototype showed a
+  validator-accepted rule on a 100 KB body returning 200 in milliseconds, i.e. the match limit stops
+  the regex and ModSecurity treats the rule as not matching (the request is NOT blocked by that
+  rule). A guard rule on `TX:MSC_PCRE_LIMITS_EXCEEDED` (`modsec/pcre-guard.conf`, `pass,log`) makes
+  the event visible, and the prototype asserts that log line plus the control cases (POST bodies are
+  scanned; a short body does not hit the limit). Consequence: an attacker can evade ONE regex rule by
+  sending input that exhausts the limit. Mitigations: body-size limits, non-regex operators
+  (`@detectSQLi`, `@pm`, CRS), and alerting on the guard rule. Policy choice (open, owner): keep
+  `pass` (availability first) or switch the guard to `deny,status:503` (fail-closed, what CRS does
+  by default for this variable); the latter turns a ReDoS input into a cheap 503 for that request only.
 - **Agent/cloud down:** traffic is unaffected; the node keeps enforcing the last applied bundle. A
   bundle expires in the agent's accounting, but the file on disk keeps being enforced (the killswitch
   bundle is the only way rules are emptied, and only deliberately).

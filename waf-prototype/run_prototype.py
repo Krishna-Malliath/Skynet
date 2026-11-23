@@ -184,11 +184,36 @@ def run(docker: str, node: render_rules.Node, rules_dir: Path) -> None:
     check("agent applied bundle seq=2 (adds ReDoS-shaped rule)",
           d == "ok" and node.applied_seq == 2, f"detail={d}")  # fmt: skip
     time.sleep(1)
-    st, secs = req(WAF, "/", "POST", {"Content-Type": "application/x-www-form-urlencoded"},
-                   REDOS_BODY, timeout=REDOS_MAX_SECONDS * 3)  # fmt: skip
-    results["notes"]["redos_request"] = {"status": st, "seconds": round(secs, 3)}
-    check(f"ReDoS-shaped 100KB body completes < {REDOS_MAX_SECONDS}s (status {st})",
-          st in (200, 403, 413, 500) and secs < REDOS_MAX_SECONDS, f"{secs:.2f}s")  # fmt: skip
+    form = {"Content-Type": "application/x-www-form-urlencoded"}
+    guard = "SKYNET-PROTO PCRE limits exceeded"
+
+    def guard_hits() -> int:
+        out = sh(docker, "exec", CONTAINER, "grep", "-c", guard, "/var/log/nginx/error.log")
+        return int(out.stdout.strip() or 0)
+
+    # 3a. control: POST bodies ARE inspected, also a 100KB one (rule 1 is a plain @rx on ARGS)
+    st, _ = req(WAF, "/", "POST", form, "q=1+union+select+2")
+    check("control: small POST body with SQLi -> 403 (body is scanned)", st == 403, f"got {st}")
+    st, _ = req(WAF, "/", "POST", form, "z=" + "a" * 100_000 + "&q=union+select+1")
+    check("control: 100KB POST body with SQLi at the end -> 403", st == 403, f"got {st}")
+    # 3b. same rule, SHORT all-'a' body: the regex runs, stays under the limit, nothing is logged
+    st, secs = req(WAF, "/", "POST", form, "q=" + "a" * 10)
+    ok = st == 200 and guard_hits() == 0
+    check("short body on the ReDoS rule -> 200, no PCRE-limit log", ok, f"{st} {secs:.3f}s")
+    # 3c. pathological body. With NO limit this is catastrophic: one unbounded + three bounded
+    # repeats on an all-'a' subject (no 'b') costs ~N*243 steps per start position. Python re,
+    # same pattern: 800 chars 1.2s, 1600 chars 4.9s (quadratic); 100000 chars would take hours.
+    st, secs = req(WAF, "/", "POST", form, REDOS_BODY, timeout=REDOS_MAX_SECONDS * 3)
+    hits = guard_hits()
+    results["notes"]["redos_request"] = {
+        "status": st,
+        "seconds": round(secs, 3),
+        "pcre_limit_log_lines": hits,
+    }
+    ok = st == 200 and secs < REDOS_MAX_SECONDS
+    check("ReDoS body: ends < 10s with 200 (fail-open on match limit), no hang", ok,
+          f"{st} {secs:.3f}s")  # fmt: skip
+    check("ReDoS body: ModSecurity logged the PCRE limit being hit", hits >= 1, f"{hits} line(s)")
     st2, _ = req(WAF, "/?q=after", timeout=5)
     check("nginx still serves right after the ReDoS request", st2 == 200, f"got {st2}")
 

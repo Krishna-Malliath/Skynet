@@ -27,7 +27,9 @@ def validate(docker: str, cand: Path) -> int:
     main_c, conf_c = cand.parent / ".cand-main.conf", cand.parent / ".cand-nginx.conf"
     try:
         main_c.write_text(
-            f"Include /etc/nginx/modsec/modsecurity.conf\nInclude {MOUNT}/{cand.name}\n",
+            "Include /etc/nginx/modsec/modsecurity.conf\n"
+            f"Include {MOUNT}/{cand.name}\n"
+            "Include /etc/nginx/modsec/pcre-guard.conf\n",
             encoding="ascii",
         )
         new = live.stdout.replace(LIVE_MAIN, f"{MOUNT}/{main_c.name}")
