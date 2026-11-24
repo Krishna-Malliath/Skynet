@@ -1,5 +1,5 @@
 """DEV ONLY demo data: one org, users, sensors, ~2000 synthetic attack events, intel, rules and a
-signed canary deployment. Idempotent: a second call finds the demo org and does nothing.
+signed, serving deployment. Idempotent: a second call finds the demo org and does nothing.
 
 Only addresses from the documentation ranges (RFC 5737) and *.example domains are used.
 Rules and the deployment go through the real API so the data passes the real checks.
@@ -26,9 +26,9 @@ from gateway.models import (
 from gateway.security import hash_password, hash_sensor_key, new_sensor_key
 
 ORG_SLUG = "demo"
-ADMIN, OPERATOR, VIEWER, DEPLOYER = (
-    f"{n}@demo.test" for n in ("admin", "operator", "viewer", "deployer")
-)
+ADMIN, OPERATOR, VIEWER, DEPLOYER, RELEASER, PROMOTER = (
+    f"{n}@demo.test" for n in ("admin", "operator", "viewer", "deployer", "releaser", "promoter")
+)  # four-eyes needs 4 admins: starts the AI run, approves, stages the rollout, promotes it
 EVENT_COUNT = 2000
 NETS = ("192.0.2", "198.51.100", "203.0.113")  # documentation ranges only
 
@@ -111,7 +111,7 @@ def _login(c: TestClient, email: str, pw: str) -> dict[str, str]:
 
 
 def _rules_and_deployment(app: FastAPI, pw: str) -> None:
-    c = TestClient(app, client=("192.0.2.1", 50000))
+    c = TestClient(app, base_url="http://127.0.0.1", client=("192.0.2.1", 50000))
     op, admin, dep = (_login(c, e, pw) for e in (OPERATOR, ADMIN, DEPLOYER))
     ids = []
     for i, spec in enumerate(RULES):
@@ -125,12 +125,11 @@ def _rules_and_deployment(app: FastAPI, pw: str) -> None:
                 200, "approve rule")
     r = c.post("/deployments", json={"rule_ids": ids[:3]}, headers=dep)
     _ok(r, 201, "create deployment")
-    # Moving to canary through the API needs a THIRD admin who touched nothing (four-eyes), so the
-    # demo flips the stage directly; the signed bundle itself is untouched.
+    # The demo starts with these 3 rules already protecting the sites (a serving deployment), so a
+    # new rollout has something to roll back to. Flipped directly: the signed bundle is untouched.
     with app.state.session_factory() as db:
         db.execute(update(RuleDeployment).where(RuleDeployment.id == uuid.UUID(r.json()["id"]))
-                   .values(status="canary",
-                           stage_percent=app.state.settings.rollout_canary_percent))
+                   .values(status="active", stage_percent=100))
         db.commit()
 
 
@@ -149,7 +148,8 @@ def seed(app: FastAPI) -> dict[str, Any] | None:
         db.flush()
         h = hash_password(pw)
         db.add_all([User(org_id=org.id, email=e, password_hash=h, role=r) for e, r in (
-            (ADMIN, "admin"), (OPERATOR, "operator"), (VIEWER, "viewer"), (DEPLOYER, "admin"))])
+            (ADMIN, "admin"), (OPERATOR, "operator"), (VIEWER, "viewer"), (DEPLOYER, "admin"),
+            (RELEASER, "admin"), (PROMOTER, "admin"))])
         keys: dict[str, str] = {}
         assets = []
         for name, kind, host in (("Demo Web Shop", "website", "shop.example.org"),
@@ -182,7 +182,8 @@ def seed(app: FastAPI) -> dict[str, Any] | None:
             db.add(IndicatorSource(indicator_id=ind.id, source="demo-feed"))
         db.commit()
     _rules_and_deployment(app, pw)
-    print(f"Demo data created. Logins: {ADMIN}, {OPERATOR}, {VIEWER}, {DEPLOYER}\n"
+    print(f"Demo data created. Logins: {ADMIN}, {OPERATOR}, {VIEWER}, {DEPLOYER},\n"
+          f"  {RELEASER}, {PROMOTER}\n"
           f"DEV-ONLY password for all of them (shown this once): {pw}\n"
           "Sensor keys (shown this once):")
     for name, key in keys.items():

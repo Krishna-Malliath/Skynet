@@ -31,17 +31,35 @@ python -m gateway.devserver --seed
 ```
 
 - The first run creates a `.devdata` folder (database + random throwaway secrets) and fills it
-  with: 1 demo organisation, 4 users, 3 sensors, 2000 fake attacks from the last 7 days, a few
-  threat indicators, 5 firewall rules and 1 signed rule rollout (in "canary" stage).
+  with: 1 demo organisation, 6 users, 3 sensors, 2000 fake attacks from the last 7 days, a few
+  threat indicators, 5 firewall rules and 1 signed rule rollout that is already protecting the demo sites.
 - It prints, **once**, the demo password and 3 sensor keys. Copy them now. (The password is also
   kept in `.devdata\dev.env` as `DEV_PASSWORD`.)
 - Logins (all use that one password): `admin@demo.test`, `operator@demo.test`,
-  `viewer@demo.test`, `deployer@demo.test` (a second admin; see "Rules and rollouts" below).
+  `viewer@demo.test`, and three more admins `deployer@`, `releaser@`, `promoter@` (see "Rules and rollouts" below).
 - Next time, run `python -m gateway.devserver` (no `--seed`) to start with the data already there.
   Running with `--seed` again is harmless: it sees the data and changes nothing.
 - Another port: `--port 8001`. It only listens on `127.0.0.1` (this PC only).
 
 Leave this window open while you use it.
+
+## Open the demo (clickable screens)
+
+With the server running, open **http://127.0.0.1:8000/app/** (use your `--port` if different). It
+needs no internet. Sign in with an email above and the password from `.devdata\dev.env`. The AI here
+is a built-in fake ("Demo AI"): no key, no network, but its drafts go through the real safety checks.
+
+The story, with the four-eyes rule (nobody approves or rolls out their own work):
+1. `admin@demo.test`: **AI assistant**, tick the opt-in, press the big button: AI drafts rules.
+2. Same user: **Rules**, open each draft, **Send for review**. Sign out.
+3. `deployer@demo.test`: **Review**, read the rule and evidence, approve.
+4. `releaser@demo.test`: **Rollout**, **Prepare a new rollout** (staged, nothing live yet). Sign out.
+5. `promoter@demo.test`: **Promote** to the small test group, press the demo button "pretend the
+   sensors applied this step", promote again to a wider group, then to everyone.
+6. **Roll back**, or the red **Emergency stop** (type STOP) and lift it again.
+
+Change the colours by editing only `cloud-brain/gateway/webapp/theme.css` (light and dark values).
+The demo screens exist only in this dev server, never in the production app.
 
 ## 3. Click around in the browser
 
@@ -98,10 +116,25 @@ Other dashboard pages to try: `/dashboard/top-targets`, `/dashboard/timeseries`,
 
 SKYNET enforces "four eyes": the person who writes a rule cannot approve it, and the person who
 approves or rolls it out cannot be the same one. In the demo, `operator` wrote the rules,
-`admin` approved them, and `deployer` created the rollout. To try the flow yourself, log in as
+`admin` approved them, and `deployer` created the rollout (that old rollout is already live). To try the flow yourself, log in as
 `operator`, create a rule, **POST /rules/{id}/submit**, then as `admin` **POST /rules/{id}/approve**.
-The AI rule writer is switched off (no AI key is set), so its calls answer "503 unavailable".
+The AI rule writer uses the offline Demo AI (admin must opt in first). Making a new rollout takes
+four different admins: one starts the AI run, one approves, one prepares the rollout, one promotes it.
 No threat feeds are contacted; nothing here talks to the internet.
+
+## Demo safety notes
+
+- `.devdata\dev.env` holds throwaway secrets. It is created exclusively with mode 0600 on
+  Linux/Mac; on Windows the file permissions (ACLs) are NOT set, so keep the folder private. It is
+  dev only and the secrets are worthless outside this PC. If it is half-written the server refuses
+  to start: delete `.devdata` and start again.
+- The server only answers requests addressed to `127.0.0.1`, `localhost` or `[::1]` (blocks DNS
+  rebinding from other websites) and refuses to start if any `SKYNET_TRUSTED_PROXY*` variable is set.
+- The "Copy key" button puts a sensor key on your clipboard. The demo overwrites the clipboard with
+  an empty value when the key dialog closes, but Windows clipboard history (Win+V) or a clipboard
+  manager may still keep a copy: clear it yourself if that matters.
+- The `/docs` API page loads its look from an internet CDN (a third-party site), so it needs
+  internet to render. The `/app/` demo itself loads nothing from outside.
 
 ## 5. Run the tests
 

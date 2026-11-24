@@ -23,7 +23,7 @@ def seeded(tmp_path_factory: pytest.TempPathFactory) -> tuple[FastAPI, Path, str
 
 
 def _auth(app: FastAPI, email: str, pw: str) -> tuple[TestClient, dict[str, str]]:
-    c = TestClient(app, client=("192.0.2.1", 50000))
+    c = TestClient(app, base_url="http://127.0.0.1", client=("192.0.2.1", 50000))
     r = c.post("/auth/login", json={"email": email, "password": pw})
     assert r.status_code == 200
     return c, {"Authorization": f"Bearer {r.json()['access_token']}"}
@@ -36,7 +36,7 @@ def test_seed_is_idempotent(seeded: tuple[FastAPI, Path, str]) -> None:
         assert db.scalar(select(func.count()).select_from(Organization)) == 1
         assert db.scalar(select(func.count()).select_from(AttackEvent)) == EVENT_COUNT
         deps = list(db.scalars(select(RuleDeployment)))
-        assert [(d.status, d.signature != "") for d in deps] == [("canary", True)]
+        assert [(d.status, d.signature != "") for d in deps] == [("active", True)]
         assert db.scalar(select(func.count()).select_from(FirewallRule)) == 5
 
 
@@ -60,10 +60,10 @@ def test_admin_sees_rules_and_deployment(seeded: tuple[FastAPI, Path, str]) -> N
     rules = c.get("/rules", headers=h).json()["items"]
     assert {r["status"] for r in rules} == {"approved", "draft"}
     deps = c.get("/deployments", headers=h).json()
-    assert [d["status"] for d in deps] == ["canary"]
+    assert [d["status"] for d in deps] == ["active"]
     assert c.get("/assets", headers=h).status_code == 200
-    # AI provider unset: its endpoints must not work (and must not call the network)
-    assert not app.state.llm_provider
+    # the dev server uses the offline fake AI (no key, no network)
+    assert app.state.llm_provider.model == "demo-fake-llm"
 
 
 def test_secrets_only_once_and_not_in_output(

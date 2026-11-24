@@ -1,0 +1,63 @@
+/* The ONLY file that defines colours. Re-skin SKYNET by editing the values below (light first,
+   dark second). Everything else in app.css uses these names via var(--name). */
+:root {
+  color-scheme: light dark;
+  --bg: #f4f5f7;
+  --surface: #ffffff;
+  --surface-2: #eceef2;
+  --text: #1c2230;
+  --muted: #566074;
+  --border: #cfd4de;
+  --accent: #2b59c3;
+  --accent-text: #ffffff;
+  --focus: #b45309;
+  --ok: #1d7a3d;
+  --ok-bg: #dff3e6;
+  --warn: #8a5a00;
+  --warn-bg: #fbeccb;
+  --danger: #b3261e;
+  --danger-bg: #fbe0de;
+  --danger-solid: #b3261e;
+  --danger-solid-text: #ffffff;
+  --info: #1f5f8b;
+  --info-bg: #dcecf7;
+  --sev-low: #3b7d4f;
+  --sev-medium: #8a6d00;
+  --sev-high: #b45309;
+  --sev-critical: #b3261e;
+  --chart-total: #2b59c3;
+  --chart-blocked: #1d7a3d;
+  --chart-grid: #d8dce5;
+  --overlay: rgba(20, 24, 34, 0.55);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #12151c;
+    --surface: #1b202b;
+    --surface-2: #252b38;
+    --text: #e8ebf2;
+    --muted: #a3acbf;
+    --border: #3a4254;
+    --accent: #7ba1ff;
+    --accent-text: #0d1220;
+    --focus: #ffb454;
+    --ok: #6fd18c;
+    --ok-bg: #1b3a27;
+    --warn: #f2c66d;
+    --warn-bg: #3d3115;
+    --danger: #ff8a80;
+    --danger-bg: #442220;
+    --danger-solid: #d93a30;
+    --danger-solid-text: #ffffff;
+    --info: #7cc4f0;
+    --info-bg: #1c3346;
+    --sev-low: #6fd18c;
+    --sev-medium: #f2d36d;
+    --sev-high: #ffa24d;
+    --sev-critical: #ff7b72;
+    --chart-total: #7ba1ff;
+    --chart-blocked: #6fd18c;
+    --chart-grid: #333a4a;
+    --overlay: rgba(0, 0, 0, 0.65);
+  }
+}
