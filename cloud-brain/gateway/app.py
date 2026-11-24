@@ -1,4 +1,5 @@
 import base64
+import logging
 import threading
 import time
 
@@ -12,6 +13,7 @@ from gateway.ai.api import orgs_router as ai_orgs_router
 from gateway.ai.api import router as ai_router
 from gateway.ai.provider import build_provider
 from gateway.assets import router as assets_router
+from gateway.auth import AuthNoStore
 from gateway.auth import router as auth_router
 from gateway.dashboard import router as dashboard_router
 from gateway.events import router as events_router
@@ -80,6 +82,12 @@ def create_app(settings: Settings | None = None, limiter: RateLimiter | None = N
         detail = [{"loc": list(e["loc"]), "msg": e["msg"], "type": e["type"]} for e in errs]
         return JSONResponse({"detail": detail}, status_code=422)
 
+    if settings.allow_sidless_access_tokens and not dev:
+        logging.getLogger("gateway.auth").warning(
+            "SKYNET_ALLOW_SIDLESS_ACCESS_TOKENS is on: access tokens without a session id "
+            "cannot be revoked; turn it off after one token lifetime"
+        )
+    app.add_middleware(AuthNoStore)  # no-store on every /auth/* response
     app.add_middleware(RulesHeaders)  # no-store + nosniff on /rules, /deployments, /sensor/deploy
     app.include_router(auth_router)
     app.include_router(assets_router)

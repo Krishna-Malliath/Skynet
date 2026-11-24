@@ -17,6 +17,7 @@ ALLOWED = {
     ("ai_rule_runs", "tokens_out"): "LLM usage counter, not a credential",
     ("organizations", "ai_daily_token_limit"): "LLM usage quota, not a credential",
     ("attack_events", "event_id"): "sensor-chosen idempotency key, not a credential",
+    ("refresh_tokens", "token_hash"): "sha256 of a 256-bit random token, unique for lookup",
     ("mfa_token_uses", "jti"): "token id only (single-use marker), never the token",
 }
 

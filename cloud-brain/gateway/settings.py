@@ -91,6 +91,18 @@ class Settings(BaseSettings):
     rate_deploy_write_per_minute: int = Field(default=20, ge=1, le=6000)  # per admin
     rate_sensor_deploy_per_minute: int = Field(default=12, ge=1, le=600)  # per node: pull + ack
     jwt_ttl_minutes: int = Field(default=15, ge=1, le=60)  # security-architecture doc: 15 min
+    # Refresh tokens (ADR-002): absolute session life, idle timeout per token, rate limits.
+    refresh_ttl_days: int = Field(default=7, ge=1, le=30)
+    refresh_idle_hours: int = Field(default=24, ge=1, le=720)
+    rate_refresh_ip_per_minute: int = Field(default=60, ge=1, le=6000)  # per IP, all attempts
+    rate_refresh_family_per_minute: int = Field(default=6, ge=1, le=600)  # per login session
+    # Used refresh token replayed within this many seconds (child still unused) = lost response:
+    # plain 401, family kept. 0 disables (every replay revokes the family).
+    refresh_grace_seconds: int = Field(default=10, ge=0, le=300)
+    max_sessions_per_user: int = Field(default=20, ge=1, le=1000)  # oldest login is revoked
+    # Access tokens without `sid` (minted before refresh tokens existed). Default refuses them;
+    # set true only for ONE token lifetime when upgrading a deployment that has live sessions.
+    allow_sidless_access_tokens: bool = False
     # AI rule writer (gateway/ai). The key comes from env only; without it the feature answers 503
     # and the app still boots. Orgs opt in themselves (organizations.ai_rule_writer_enabled).
     anthropic_api_key: SecretStr | None = None

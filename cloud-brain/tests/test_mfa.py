@@ -165,7 +165,7 @@ def test_mfa_token_lifetime_is_five_minutes(world: World) -> None:
 
 def test_login_without_mfa_unchanged(world: World) -> None:
     r = world.client.post("/auth/login", json={"email": "viewer@a.test", "password": TEST_PASSWORD})
-    assert r.status_code == 200 and set(r.json()) == {"access_token", "token_type"}
+    assert r.status_code == 200 and set(r.json()) == {"access_token", "refresh_token", "token_type"}
 
 
 def test_secret_and_codes_never_in_audit(world: World) -> None:

@@ -14,6 +14,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+      - run: python ../scripts/check_lock.py . ../guard-post  # lockfile drift vs pyproject
       - run: pip install --require-hashes -r requirements.txt  # hashed runtime pins; dev tools unpinned
       - run: pip install -e ".[dev]"
       - run: ruff check .

@@ -39,6 +39,7 @@ def create_token(
     org_id: uuid.UUID,
     role: str,
     ttl_seconds: int | None = None,
+    sid: uuid.UUID | None = None,
 ) -> str:
     now = datetime.now(UTC)
     ttl = timedelta(seconds=settings.jwt_ttl_minutes * 60 if ttl_seconds is None else ttl_seconds)
@@ -49,6 +50,8 @@ def create_token(
         "iat": now,
         "exp": now + ttl,
     }
+    if sid is not None:  # login session id: lets logout / reuse detection kill this token
+        claims["sid"] = str(sid)
     return jwt.encode(claims, settings.jwt_secret.get_secret_value(), algorithm=_ALG)
 
 
@@ -118,6 +121,15 @@ def verify_totp(secret: str, code: str, last_step: int | None) -> int | None:
     if matched is None or (last_step is not None and matched <= last_step):
         return None
     return matched
+
+
+def new_refresh_token() -> str:
+    return "rt_" + secrets.token_urlsafe(32)  # 256 random bits, shown to the client once
+
+
+def hash_refresh_token(token: str) -> str:
+    # sha256 is enough for a 256-bit random value and allows lookup by hash (as sensor keys).
+    return hashlib.sha256(token.encode()).hexdigest()
 
 
 def new_sensor_key() -> str:

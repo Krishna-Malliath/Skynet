@@ -13,6 +13,7 @@ Four-eyes: the creator of a deployment must not have authored or approved any in
 Audit rows carry seq/kind/status/hash only, never rule content. A missing signing key answers 503.
 """
 
+import base64
 import hashlib
 import math
 import threading
@@ -24,7 +25,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal, Self
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -723,17 +724,35 @@ def create_deployment(
 
 @router.get("", response_model=list[DeploymentOut], dependencies=_R)
 def list_deployments(
+    response: Response,
     scope: TenantScope = Depends(get_scope),
     limit: Annotated[int, Query(ge=1, le=100)] = 25,
+    cursor: Annotated[str | None, Query(max_length=200)] = None,
 ) -> list[DeploymentOut]:
-    # shortcut: newest first, capped at `limit`, no cursor; add one when deployments pile up.
+    """Newest first. Still a plain list; when more remain, `X-Next-Cursor` holds the keyset cursor
+    (seq desc, id) to pass back as `cursor`."""
     q = (
         scope.select(RuleDeployment)
         .options(defer(RuleDeployment.manifest))  # lists never load the rule bodies
-        .order_by(RuleDeployment.seq.desc())
-        .limit(limit)
+        .order_by(RuleDeployment.seq.desc(), RuleDeployment.id)
+        .limit(limit + 1)
     )
-    return [_out(d) for d in scope.db.scalars(q)]
+    if cursor:
+        try:
+            raw = base64.urlsafe_b64decode(cursor.encode()).decode()
+            c_seq, _, c_id = raw.partition("|")
+            seq, ident = int(c_seq), uuid.UUID(c_id)
+        except ValueError:  # also bad base64 / utf-8
+            raise HTTPException(400, "Invalid cursor") from None
+        q = q.where(
+            or_(RuleDeployment.seq < seq, (RuleDeployment.seq == seq) & (RuleDeployment.id > ident))
+        )
+    rows = list(scope.db.scalars(q))
+    if len(rows) > limit:
+        rows = rows[:limit]
+        raw = f"{rows[-1].seq}|{rows[-1].id}"
+        response.headers["X-Next-Cursor"] = base64.urlsafe_b64encode(raw.encode()).decode()
+    return [_out(d) for d in rows]
 
 
 @router.get("/{dep_id}", response_model=DeploymentDetail, dependencies=_R)

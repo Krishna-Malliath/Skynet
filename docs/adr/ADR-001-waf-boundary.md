@@ -104,9 +104,29 @@ run would contradict.
 
 ## Experiment results (ReDoS bound, R-01/R-05)
 
-Status: NOT YET OBSERVED. Results appear in the CI step summary and `results.json`
-(`experiments`, `redos_bound_status`) of the first run containing `waf-prototype/experiments.py`;
-the orchestrator updates this ADR after that run. No figure is claimed here.
+Observed in CI run 45360005057 (commit 1ef257a, green): `redos_bound_status = NO_SLOW_SHAPE_FOUND`.
+libmodsecurity is linked against libpcre2-8 10.42-1+deb12u2 (Debian bookworm). All 13 shapes ran fast
+in all three configs. Slowest cell: `bounded_only_256` at 1,000,000 bytes, 0.532 s production, 0.449 s
+very_high, 0.426 s very_low. Most shapes took < 0.05 s even at 1 MB. Timings were identical across the
+three limit configs (very_low 1000/100 changed nothing).
+
+Conclusions:
+- (a) Confidence medium: within this 13-shape catalogue the validator's structural caps keep every
+  accepted rule cheap on bodies up to 1 MB, so the validator is the effective ReDoS protection.
+- (b) Confidence high that no effect was measured, low on the cause: `SecPcreMatchLimit` and
+  `SecPcreMatchLimitRecursion` made NO measurable difference in this build (very_low behaved like
+  production). They must NOT be described as the protection. "The limits bound the work" stays
+  UNPROVEN: no case was produced where the limits changed the outcome (likely PCRE2 JIT ignoring
+  them, or simply no slow case).
+- (c) Not shown: shapes outside the catalogue, other PCRE builds or versions, CPU under concurrent
+  load, non-body variables, header-heavy requests.
+
+R-05 regex point: mitigated by validator caps; node limits not shown effective. Recommendation: keep
+the limits configured (belt and braces) and keep the validator caps pinned by tests.
+
+Next experiment ideas: fuzz validator-accepted regexes (random shapes within the caps) against
+libpcre2 and report the slowest; a concurrency test (parallel pathological requests, measure latency
+of benign traffic); header- and cookie-variable variants; a build with JIT disabled.
 
 Method (one CI run, nothing asserted except UNBOUNDED): 13 `@rx` shapes, each checked to be accepted by
 the cloud validator (unbounded repeat plus bounded repeats, bounded product 256, `\w+`/`\s+`/`.*`

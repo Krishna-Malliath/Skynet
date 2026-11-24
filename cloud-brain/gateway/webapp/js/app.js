@@ -83,7 +83,7 @@ function shell() {
   const menu = h("button", { type: "button", class: "menu-btn", "aria-expanded": "false", "aria-controls": "nav" }, "Menu");
   menu.addEventListener("click", () => { const o = nav.classList.toggle("open"); menu.setAttribute("aria-expanded", String(o)); });
   const out = h("button", { type: "button" }, "Sign out");
-  out.addEventListener("click", () => { session.clear(); me = null; loginScreen(); });
+  out.addEventListener("click", async () => { try { await api("POST", "/auth/logout", {}); } catch { /* already signed out */ } session.clear(); me = null; loginScreen(); });
   const gbtn = h("button", { type: "button" }, "Demo guide");
   gbtn.addEventListener("click", () => { flag("skynet_guide_hidden", "0"); route(); });
   const main = h("main", { id: "main" });

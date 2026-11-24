@@ -1231,3 +1231,14 @@ def test_fleet_cache_single_flight_lru_and_eviction(dw: World) -> None:
     assert uuid.UUID(d["id"]) in deploy_mod._FLEETS.lru  # canary: cached
     assert promote(dw, d, n=2).status_code == 200  # rolling, then active
     assert uuid.UUID(d["id"]) not in deploy_mod._FLEETS.lru  # serving: evicted
+
+
+def test_list_deployments_cursor_and_cap(dw: World) -> None:
+    stage(dw, [approved(dw)])
+    r = call(dw, ADMIN3, "GET", "/deployments?limit=1")
+    assert r.status_code == 200 and isinstance(r.json(), list) and len(r.json()) == 1
+    assert "x-next-cursor" not in r.headers  # only one deployment: no next page
+    assert call(dw, ADMIN3, "GET", "/deployments?limit=101").status_code == 422
+    assert call(dw, ADMIN3, "GET", "/deployments?cursor=%21%21").status_code == 400
+    cur = base64.urlsafe_b64encode(f"{r.json()[0]['seq']}|{r.json()[0]['id']}".encode()).decode()
+    assert call(dw, ADMIN3, "GET", f"/deployments?cursor={cur}").json() == []

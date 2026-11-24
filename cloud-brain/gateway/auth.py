@@ -1,3 +1,4 @@
+import logging
 import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -11,10 +12,12 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 from sqlalchemy import CursorResult, Result, Select, and_, case, delete, or_, select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
+from starlette.datastructures import MutableHeaders
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from gateway.models import AuditLog, MfaTokenUse, Organization, User
+from gateway.models import AuditLog, AuthSession, MfaTokenUse, Organization, RefreshToken, User
 from gateway.ratelimit import Decision, RateLimiter, client_ip, source_bucket
 from gateway.security import (
     DUMMY_HASH,
@@ -24,11 +27,36 @@ from gateway.security import (
     decode_token,
     decrypt_secret,
     encrypt_secret,
+    hash_refresh_token,
+    new_refresh_token,
     verify_password,
     verify_totp,
 )
 from gateway.settings import Settings
 
+
+class AuthNoStore:
+    """ASGI middleware: Cache-Control: no-store on EVERY /auth/* response, errors included
+    (a dependency cannot set headers on a 401/422/429/503 answer)."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or not scope.get("path", "").startswith("/auth/"):
+            await self.app(scope, receive, send)
+            return
+
+        async def wrapped(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                message.setdefault("headers", [])
+                MutableHeaders(scope=message)["Cache-Control"] = "no-store"
+            await send(message)
+
+        await self.app(scope, receive, wrapped)
+
+
+log = logging.getLogger("gateway.auth")
 router = APIRouter(prefix="/auth", tags=["auth"])
 _bearer = HTTPBearer(auto_error=False)
 MFA_MAX_FAILURES = 5
@@ -165,7 +193,12 @@ class LoginIn(BaseModel):
 
 class TokenOut(BaseModel):
     access_token: str
+    refresh_token: str
     token_type: str = "bearer"  # noqa: S105
+
+
+class RefreshIn(BaseModel):
+    refresh_token: str = Field(min_length=1, max_length=128)  # cap before hashing
 
 
 class MfaChallengeOut(BaseModel):
@@ -190,6 +223,92 @@ class MfaSetupOut(BaseModel):
     provisioning_uri: str
 
 
+def _aware(dt: datetime) -> datetime:
+    return dt if dt.tzinfo else dt.replace(tzinfo=UTC)  # SQLite returns naive datetimes
+
+
+def _mint_refresh(
+    db: Session, settings: Settings, sess: AuthSession, now: datetime, token_id: uuid.UUID
+) -> str:
+    """Add a refresh token row (no commit); returns the raw token, which is never stored."""
+    raw = new_refresh_token()
+    idle = now + timedelta(hours=settings.refresh_idle_hours)
+    db.add(
+        RefreshToken(
+            id=token_id, family_id=sess.id, user_id=sess.user_id, org_id=sess.org_id,
+            token_hash=hash_refresh_token(raw), issued_at=now,
+            expires_at=min(idle, _aware(sess.expires_at)),
+        )
+    )  # fmt: skip
+    return raw
+
+
+def _start_session(db: Session, settings: Settings, user: User) -> tuple[TokenOut, str]:
+    """New login session + first refresh token (no commit: the caller's audit() commits)."""
+    now = datetime.now(UTC)
+    sess = AuthSession(
+        id=uuid.uuid4(), user_id=user.id, org_id=user.org_id, mfa=user.mfa_enabled,
+        created_at=now, expires_at=now + timedelta(days=settings.refresh_ttl_days),
+    )  # fmt: skip
+    db.add(sess)
+    db.flush()  # the family row must exist before its token (FK)
+    raw = _mint_refresh(db, settings, sess, now, uuid.uuid4())
+    live = list(
+        db.scalars(
+            select(AuthSession.id)
+            .where(
+                AuthSession.user_id == user.id,
+                AuthSession.revoked_at.is_(None),
+                AuthSession.expires_at > now,
+            )
+            .order_by(AuthSession.created_at.asc(), AuthSession.id.asc())
+        )
+    )
+    over = live[: max(len(live) - settings.max_sessions_per_user, 0)]  # oldest first
+    if over:  # cap live sessions per user: the oldest logins are signed out
+        db.execute(
+            update(AuthSession)
+            .where(AuthSession.id.in_(over))
+            .values(revoked_at=now, revoke_reason="session_cap")
+        )
+    access = create_token(settings, user.id, user.org_id, user.role, sid=sess.id)
+    return TokenOut(access_token=access, refresh_token=raw), str(sess.id)
+
+
+def revoke_user_sessions(db: Session, user_id: uuid.UUID, reason: str) -> int:
+    """Revoke every live session of a user (no commit). Call it from any future password change,
+    role change or deactivation path; get_principal then refuses their access tokens at once."""
+    res = db.execute(
+        update(AuthSession)
+        .where(AuthSession.user_id == user_id, AuthSession.revoked_at.is_(None))
+        .values(revoked_at=datetime.now(UTC), revoke_reason=reason)
+    )
+    return _rowcount(res)
+
+
+def purge_expired_refresh_tokens(db: Session, now: datetime, chunk: int = 1000) -> int:
+    """Delete expired tokens and sessions in chunks (an expired token is refused anyway).
+
+    Non-fatal: a DB error is logged, rolled back, and the count so far returned. Runs only inside
+    the intel scheduler service (python -m gateway.intel serve); without it the tables grow.
+    """
+    n = 0
+    try:
+        for model in (RefreshToken, AuthSession):
+            while True:
+                ids = list(
+                    db.scalars(select(model.id).where(model.expires_at < now).limit(chunk))
+                )
+                if not ids:
+                    break
+                n += _rowcount(db.execute(delete(model).where(model.id.in_(ids))))
+                db.commit()
+    except SQLAlchemyError:
+        db.rollback()
+        log.warning("refresh token purge failed after %d rows", n)
+    return n
+
+
 @router.post("/login", response_model=TokenOut | MfaChallengeOut)
 def login(
     body: LoginIn, request: Request, db: Session = Depends(get_db)
@@ -211,8 +330,9 @@ def login(
         audit(db, request, "user.login_mfa_challenge", user)
         return MfaChallengeOut(mfa_token=create_mfa_token(settings, user.id, user.org_id))
     user.last_login_at = datetime.now(UTC)
-    audit(db, request, "user.login", user)  # commit also persists last_login_at
-    return TokenOut(access_token=create_token(settings, user.id, user.org_id, user.role))
+    out, sid = _start_session(db, settings, user)
+    audit(db, request, "user.login", user, meta={"sid": sid})  # commit persists it all
+    return out
 
 
 def _mfa_reserve(db: Session, user: User) -> tuple[bool, bool]:
@@ -328,8 +448,9 @@ def login_mfa(body: MfaLoginIn, request: Request, db: Session = Depends(get_db))
         _limiter(request).release(fail_key)
     _mfa_reset(db, user)
     user.last_login_at = datetime.now(UTC)
-    audit(db, request, "user.login", user, meta={"mfa": True})
-    return TokenOut(access_token=create_token(settings, user.id, user.org_id, user.role))
+    out, sid = _start_session(db, settings, user)
+    audit(db, request, "user.login", user, meta={"mfa": True, "sid": sid})
+    return out
 
 
 @dataclass(frozen=True)
@@ -338,6 +459,7 @@ class Principal:
     org_id: uuid.UUID
     role: str
     email: str
+    sid: uuid.UUID | None = None  # login session; None only for pre-refresh-token access tokens
 
 
 def get_principal(
@@ -350,6 +472,7 @@ def get_principal(
     try:
         claims = decode_token(request.app.state.settings, creds.credentials)
         user_id, org_id = uuid.UUID(str(claims["sub"])), uuid.UUID(str(claims["org_id"]))
+        sid = uuid.UUID(str(claims["sid"])) if "sid" in claims else None
     except (jwt.PyJWTError, KeyError, ValueError):
         raise _unauthorized() from None
     # Re-check DB so deactivation takes effect and role/org come from the DB, not the token.
@@ -357,7 +480,19 @@ def get_principal(
     org = db.get(Organization, org_id)
     if not (user and org and user.is_active and org.is_active and user.org_id == org_id):
         raise _unauthorized()
-    return Principal(user.id, user.org_id, user.role, user.email)
+    if sid is None:
+        if not request.app.state.settings.allow_sidless_access_tokens:
+            raise _unauthorized()
+    else:  # one primary-key lookup per request: logout / reuse detection bite immediately
+        sess = db.get(AuthSession, sid)
+        if (
+            sess is None
+            or sess.revoked_at is not None
+            or sess.user_id != user.id
+            or _aware(sess.expires_at) <= datetime.now(UTC)
+        ):
+            raise _unauthorized()
+    return Principal(user.id, user.org_id, user.role, user.email, sid)
 
 
 class TenantScope:
@@ -390,6 +525,147 @@ def require_role(*roles: str) -> Callable[[Principal], Principal]:
 @router.get("/me")
 def me(p: Principal = Depends(get_principal)) -> dict[str, str]:
     return {"id": str(p.user_id), "org_id": str(p.org_id), "role": p.role, "email": p.email}
+
+
+def _refresh_denied(
+    db: Session, request: Request, sess: AuthSession, row: RefreshToken,
+    action: str, reason: str, *, revoke: bool,
+) -> HTTPException:  # fmt: skip
+    """Optionally revoke the family, audit (deduped per session and action), generic 401.
+
+    auth.refresh_reuse = a used token came back (possible theft). auth.refresh_denied is
+    informational (revoked session, user/MFA state, grace). Meta: reason, family id and a hash
+    fingerprint, never the token.
+    """
+    if revoke:
+        db.execute(
+            update(AuthSession)
+            .where(AuthSession.id == sess.id, AuthSession.revoked_at.is_(None))
+            .values(revoked_at=datetime.now(UTC), revoke_reason=reason[:32])
+        )
+    lim = _limiter(request)
+    if lim.first(f"rl:aud:refresh:{action}:{lim.subject(str(sess.id))}", 300):
+        user = db.get(User, sess.user_id)
+        meta = {"reason": reason, "sid": str(sess.id), "fp": row.token_hash[:8]}
+        audit(db, request, action, user, resource_type="auth_session",
+              resource_id=sess.id, meta=meta)  # fmt: skip
+    else:
+        db.commit()  # persist the revoke; the repeat is not audited again
+    return _unauthorized()
+
+
+@router.post("/refresh", response_model=TokenOut)
+def refresh(body: RefreshIn, request: Request, db: Session = Depends(get_db)) -> TokenOut:
+    """Rotate: the presented token dies, a new one (same family) and a new access JWT return.
+
+    A used token revokes the whole family (unless it was used within the grace window and its
+    child is still unused: then a plain 401). Every failure is the same generic 401.
+    """
+    settings: Settings = request.app.state.settings
+    lim = _limiter(request)
+    ip = client_ip(request, settings.trusted_proxy_hops, settings.trusted_proxies)
+    key = f"rl:ip:refresh:{ip}"
+    d = lim.hit(key, settings.rate_refresh_ip_per_minute, 60)
+    if not d.allowed:
+        raise _too_many(db, request, None, key, d, "refresh", "ip")
+    row = db.scalar(
+        select(RefreshToken).where(
+            RefreshToken.token_hash == hash_refresh_token(body.refresh_token)
+        )
+    )
+    sess = db.get(AuthSession, row.family_id) if row else None
+    if row is None or sess is None:
+        raise _unauthorized()
+    # Per session, BEFORE the revoked/used branches: replaying a dead token cannot flood either.
+    fam = f"rl:refresh:fam:{lim.subject(str(sess.id))}"
+    d = lim.hit(fam, settings.rate_refresh_family_per_minute, 60)
+    if not d.allowed:
+        raise _too_many(db, request, None, fam, d, "refresh", "session")
+    now = datetime.now(UTC)
+    if sess.revoked_at is not None:
+        raise _refresh_denied(
+            db, request, sess, row, "auth.refresh_denied", "revoked", revoke=False
+        )
+    if row.used_at is not None:
+        grace = timedelta(seconds=settings.refresh_grace_seconds)
+        child = db.get(RefreshToken, row.replaced_by) if row.replaced_by else None
+        if (
+            grace > timedelta(0)
+            and now - _aware(row.used_at) < grace
+            and child is not None
+            and child.used_at is None
+        ):  # the response was probably lost: refuse, but do not punish the family
+            raise _refresh_denied(
+                db, request, sess, row, "auth.refresh_denied", "grace", revoke=False
+            )
+        raise _refresh_denied(db, request, sess, row, "auth.refresh_reuse", "reuse", revoke=True)
+    if _aware(row.expires_at) <= now or _aware(sess.expires_at) <= now:
+        raise _unauthorized()
+    user = db.get(User, sess.user_id)
+    org = db.get(Organization, sess.org_id)
+    ok = bool(user and org and user.is_active and org.is_active and user.org_id == sess.org_id)
+    if not (ok and user) or user.mfa_enabled != sess.mfa:  # MFA state changed: log in again
+        raise _refresh_denied(
+            db, request, sess, row, "auth.refresh_denied", "user_state", revoke=True
+        )
+    new_id = uuid.uuid4()
+    # Atomic claim: only one of two concurrent refreshes matches, and never into a session that
+    # a logout revoked (or that expired) after the checks above.
+    live = (
+        select(AuthSession.id)
+        .where(
+            AuthSession.id == sess.id,
+            AuthSession.revoked_at.is_(None),
+            AuthSession.expires_at > now,
+        )
+        .exists()
+    )
+    res = db.execute(
+        update(RefreshToken)
+        .where(RefreshToken.id == row.id, RefreshToken.used_at.is_(None), live)
+        .values(used_at=now, replaced_by=new_id)
+    )
+    if _rowcount(res) != 1:
+        db.rollback()
+        fresh = db.get(AuthSession, sess.id)
+        if fresh is None or fresh.revoked_at is not None or _aware(fresh.expires_at) <= now:
+            raise _refresh_denied(
+                db, request, sess, row, "auth.refresh_denied", "revoked", revoke=False
+            )
+        raise _refresh_denied(db, request, sess, row, "auth.refresh_reuse", "reuse", revoke=True)
+    raw = _mint_refresh(db, settings, sess, now, new_id)
+    db.commit()
+    access = create_token(settings, user.id, user.org_id, user.role, sid=sess.id)  # role from DB
+    return TokenOut(access_token=access, refresh_token=raw)
+
+
+@router.post("/logout")
+def logout(
+    request: Request, p: Principal = Depends(get_principal), db: Session = Depends(get_db)
+) -> dict[str, bool]:
+    """Revoke the caller's session (its refresh family and this access token via `sid`).
+
+    A 401 here means the session is already gone: clients treat it as logged out.
+    """
+    if p.sid is None:  # pre-refresh-token access token: there is no session to revoke
+        raise HTTPException(400, "No session to revoke")
+    db.execute(
+        update(AuthSession)
+        .where(AuthSession.id == p.sid, AuthSession.revoked_at.is_(None))
+        .values(revoked_at=datetime.now(UTC), revoke_reason="logout")
+    )
+    audit(db, request, "auth.logout", p, resource_type="auth_session", resource_id=p.sid,
+          meta={"sid": str(p.sid)})  # fmt: skip
+    return {"logged_out": True}
+
+
+@router.post("/logout-all")
+def logout_all(
+    request: Request, p: Principal = Depends(get_principal), db: Session = Depends(get_db)
+) -> dict[str, int]:
+    n = revoke_user_sessions(db, p.user_id, "logout_all")
+    audit(db, request, "auth.logout_all", p, meta={"sessions": n})
+    return {"revoked": n}
 
 
 def _current_user(db: Session, p: Principal) -> User:

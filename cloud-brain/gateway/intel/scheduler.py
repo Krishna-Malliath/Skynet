@@ -21,6 +21,7 @@ from datetime import UTC, datetime
 import httpx
 from sqlalchemy.orm import Session, sessionmaker
 
+from gateway.auth import purge_expired_refresh_tokens
 from gateway.intel import lease
 from gateway.intel.feeds import FEEDS, Feed
 from gateway.intel.fetch import make_client
@@ -116,6 +117,11 @@ def tick(
             _recompute(factory, clock())
         except Exception:  # noqa: BLE001
             log.warning("recompute_stale: lease error")
+        try:  # idempotent DELETE of expired refresh tokens/sessions: safe in every copy
+            with factory() as db:
+                purge_expired_refresh_tokens(db, clock())
+        except Exception:  # noqa: BLE001
+            log.warning("refresh token purge failed")
     return results
 
 

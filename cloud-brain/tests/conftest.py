@@ -103,6 +103,7 @@ def _build(db_url: str, **limits: Any) -> Iterator[World]:
             "env": "dev",
             "database_url": db_url,
             "redis_url": TEST_REDIS_URL,
+            "allow_sidless_access_tokens": True,  # tests mint sid-less tokens; default is False
             **limits,
         }
     )
