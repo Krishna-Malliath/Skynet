@@ -3,6 +3,7 @@ closed). The sensor key is read from a file or GUARD_POST_SENSOR_KEY and never l
 
 import base64
 import binascii
+import ipaddress
 import os
 import sys
 import tomllib
@@ -10,10 +11,13 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 from guard_post.verify import NODE_LIMITS
+
+if TYPE_CHECKING:
+    from guard_post.telemetry import TelemetryConfig
 
 KEY_ENV = "GUARD_POST_SENSOR_KEY"
 CONFIG_ENV = "GUARD_POST_CONFIG"
@@ -48,6 +52,7 @@ class Config:
     backoff_max: float
     http_timeout: float
     status_path: Path
+    telemetry: "TelemetryConfig | None" = None  # None: no heartbeat, no event shipping
     audit_every: int = 10  # re-check the rules file against the stored bundle every N cycles
     key_expiry: Mapping[str, datetime] = field(default_factory=dict)  # key_id -> not_after
 
@@ -64,7 +69,7 @@ _KEYS = {
     "cloud_url", "allow_http_localhost", "org_id", "sensor_key_file", "trusted_keys", "state_dir",
     "rules_path", "file_mode", "validate_cmd", "allow_no_validate", "reload_cmd",
     "command_timeout", "node_limits", "max_response_bytes", "poll_interval", "jitter",
-    "backoff_max", "http_timeout", "audit_every",
+    "backoff_max", "http_timeout", "audit_every", "telemetry",
 }  # fmt: skip
 
 
@@ -131,6 +136,54 @@ def load_public_key(path: Path) -> bytes:
     if len(raw) != 32:
         raise _bad("trusted_keys")
     return raw
+
+
+_TEL = {
+    "audit_log", "from_start", "real_ip_header", "trusted_proxies", "max_line_bytes",
+    "snippet_bytes", "batch_size", "batch_bytes", "spool_max_bytes", "heartbeat_interval",
+    "health_cmd", "step_budget", "block_statuses",
+}  # fmt: skip
+
+
+def _telemetry(raw: Any, base: Path) -> "TelemetryConfig | None":
+    from guard_post.telemetry import TelemetryConfig  # lazy: telemetry imports this module
+
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or set(raw) - _TEL:
+        raise _bad("telemetry")
+    log = raw.get("audit_log")
+    if log is not None and (not isinstance(log, str) or not log or "\0" in log):
+        raise _bad("telemetry.audit_log")
+    rip, nets = raw.get("real_ip_header", ""), raw.get("trusted_proxies", [])
+    if not isinstance(rip, str) or len(rip) > 64 or not isinstance(nets, list):
+        raise _bad("telemetry.real_ip_header")
+    try:
+        for n in nets:
+            ipaddress.ip_network(n, strict=False)
+    except (ValueError, TypeError):
+        raise _bad("telemetry.trusted_proxies") from None
+    if rip and not nets:
+        raise _bad("telemetry.trusted_proxies")  # never trust a client-supplied header blindly
+    bs = raw.get("block_statuses", [403])
+    if not isinstance(bs, list) or not all(type(x) is int and 100 <= x <= 599 for x in bs):
+        raise _bad("telemetry.block_statuses")
+    fs = raw.get("from_start", False)
+    if not isinstance(fs, bool):
+        raise _bad("telemetry.from_start")
+    q = Path(log) if log else None
+    return TelemetryConfig(
+        audit_log=(q if q.is_absolute() else base / q) if q else None, from_start=fs,
+        real_ip_header=rip, trusted_proxies=tuple(nets),
+        max_line_bytes=int(_num(raw, "max_line_bytes", 262_144, 1024, 4_194_304)),
+        snippet_bytes=int(_num(raw, "snippet_bytes", 200, 0, 500)),
+        batch_size=int(_num(raw, "batch_size", 100, 1, 100)),
+        batch_bytes=int(_num(raw, "batch_bytes", 512_000, 4096, 900_000)),
+        spool_max_bytes=int(_num(raw, "spool_max_bytes", 52_428_800, 4096, 2_147_483_648)),
+        heartbeat_interval=_num(raw, "heartbeat_interval", 60, 0, 86_400),
+        health_cmd=_argv(raw, "health_cmd"), step_budget=_num(raw, "step_budget", 20, 1, 300),
+        block_statuses=tuple(bs),
+    )  # fmt: skip
 
 
 def load_config(path: Path) -> Config:
@@ -224,4 +277,5 @@ def load_config(path: Path) -> Config:
         backoff_max=_num(raw, "backoff_max", 900, 5, 86_400),
         http_timeout=_num(raw, "http_timeout", 10, 1, 120), status_path=state_dir / "status.json",
         audit_every=int(_num(raw, "audit_every", 10, 1, 10_000)), key_expiry=expiry,
+        telemetry=_telemetry(raw.get("telemetry"), base),
     )  # fmt: skip

@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal, TypeVar
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from pydantic import (
     AwareDatetime,
@@ -204,10 +204,12 @@ _ev_body = _body(
 
 @router.post("/heartbeat")
 def heartbeat(
+    response: Response,
     raw: bytes = Depends(_hb_body),
     sensor: Sensor = Depends(get_sensor),
     db: Session = Depends(get_db),
 ) -> dict[str, str]:
+    response.headers["Cache-Control"] = "no-store"
     body = _parse(HeartbeatIn, raw)
     db.execute(
         update(Asset)
@@ -221,10 +223,12 @@ def heartbeat(
 @router.post("/events", response_model=IngestOut)
 def ingest_events(
     request: Request,
+    response: Response,
     raw: bytes = Depends(_ev_body),
     sensor: Sensor = Depends(get_sensor),
     db: Session = Depends(get_db),
 ) -> IngestOut:
+    response.headers["Cache-Control"] = "no-store"
     batch = _parse(EventBatch, raw)
     now = datetime.now(UTC)
     rows: list[dict[str, Any]] = []

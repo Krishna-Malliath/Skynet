@@ -45,6 +45,7 @@ class Pulled:
 class Fetcher:
     def __init__(self, cfg: Config, transport: httpx.BaseTransport | None = None) -> None:
         self._cfg = cfg
+        self.server_date = ""  # Date header of the last response (clock-skew hint)
         self._client = httpx.Client(
             timeout=httpx.Timeout(cfg.http_timeout, connect=min(cfg.http_timeout, 10.0)),
             follow_redirects=False,
@@ -74,6 +75,7 @@ class Fetcher:
                     (r.url.port or (443 if c.secure else 80)) != c.port
                 ):
                     raise FetchError("unexpected_host")
+                self.server_date = r.headers.get("date", "")[:64]
                 if r.is_redirect or 300 <= r.status_code < 400:
                     raise FetchError("redirect_refused")
                 if r.headers.get("content-encoding", "identity").strip().lower() not in (
@@ -103,6 +105,10 @@ class Fetcher:
         except httpx.HTTPError as exc:  # never str(exc): it can embed the request URL
             raise FetchError(f"network_error_{type(exc).__name__}") from None
         return b"".join(chunks)
+
+    def post(self, path: str, body: dict[str, Any], cap: int = 65_536) -> bytes:
+        """POST JSON through the same hardened path (telemetry); FetchError http_NNN if not 200."""
+        return self._request("POST", path, cap, body=body)
 
     def pull(self, have_seq: int | None) -> Pulled:
         params = {"have_seq": have_seq} if have_seq is not None else None

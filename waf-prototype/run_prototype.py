@@ -21,6 +21,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import experiments
+import telemetry_proof
 import render_rules
 from node_cmd import CONTAINER
 
@@ -288,6 +289,8 @@ def run(docker: str, node: render_rules.Node, rules_dir: Path) -> None:
     # 6. telemetry: informational only (the audit write is synchronous and in-process)
     wc = sh(docker, "exec", CONTAINER, "sh", "-c", "wc -l < /var/log/nginx/modsec_audit.log")
     results["notes"]["audit_log_json_lines"] = wc.stdout.strip()
+    # 6b. M1 proof: real telemetry reader/spool/sender on the container's audit log
+    telemetry_proof.run(docker, CONTAINER, node.cfg, WAF, req, sh, check, results)
 
     # 7. ReDoS experiment (data, not assertions; fatal only if UNBOUNDED). Runs last: it rewrites
     # the node limits and the rules file, then restores production limits.
@@ -331,6 +334,9 @@ def finish(docker: str) -> int:
         md += f"slow with very high limits: {exp['slow_with_high_limits']}\n\n"
         md += f"exploratory 1MB cells >5s under production: {exp['exploratory_1mb_unbounded']}\n\n"
         md += "PCRE build: " + json.dumps(exp["diag"].get("ldd_module", "")) + "\n\n"
+    tel = results["notes"].get("telemetry")
+    if tel:
+        md += "### Telemetry (M1)\n\n```json\n" + json.dumps(tel, indent=1) + "\n```\n\n"
     if lat:
         md += (
             f"Latency over {lat['requests']} requests (ms, shared runner, indicative only): "

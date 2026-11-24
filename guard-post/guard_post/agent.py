@@ -22,6 +22,7 @@ from guard_post.apply import ApplyError, apply_rules, lkg_path, render, restore,
 from guard_post.config import Config, check_path
 from guard_post.fetch import VERSION, Fetcher, FetchError, Pulled, RateLimited
 from guard_post.state import State, StateError
+from guard_post.telemetry import Info, Telemetry
 from guard_post.verify import MAX_SKEW, BundleError, bundle_sha256, verify_bundle
 
 log = logging.getLogger("guard_post")
@@ -63,6 +64,8 @@ class Agent:
         self.cycles = 0
         self.dns_skipped = 0
         self._lock: Any = None
+        self.telemetry: Telemetry | None = None
+        self.rule_count = 0
 
     # ------------------------------------------------------------------ start / reconcile
 
@@ -81,9 +84,24 @@ class Agent:
             self.close()
             raise
         self._audit()
+        self.rule_count = self._stored_rule_count()
+        if self.cfg.telemetry is not None:
+            try:
+                self.telemetry = Telemetry(self.cfg, self.fetcher, self._now, self._mono)
+            except OSError:
+                log.error("telemetry disabled: its directory is not usable")
         self._status()
 
+    def _stored_rule_count(self) -> int:
+        try:
+            d = json.loads(self._bundle_path().read_text(encoding="utf-8"))
+            return len(d["bundle"]["rules"]) if d["bundle"]["seq"] == self.state.applied_seq else 0
+        except (OSError, ValueError, KeyError, TypeError):
+            return 0
+
     def close(self) -> None:
+        if self.telemetry is not None:
+            self.telemetry.close()
         if self._lock is not None:
             self._lock.close()
             self._lock = None
@@ -165,8 +183,15 @@ class Agent:
             delay = self._pull()
         finally:
             self._send_acks()
+            self._telemetry()
             self._status()
         return delay
+
+    def _telemetry(self) -> None:
+        """Heartbeat + event shipping: own error isolation and time budget; never blocks a pull."""
+        if self.telemetry is None:
+            return
+        self.telemetry.step(Info(self.state.applied_seq, self.rule_count, self.detail == "ok"))
 
     def safe_step(self) -> float:
         """step() that can never kill the loop: any unexpected error is logged (type only)."""
@@ -271,6 +296,7 @@ class Agent:
         self.repair = False
         self.dns_skipped = skipped
         self.last_apply = self._now()
+        self.rule_count = len(r.bundle["rules"])
         try:  # after the state: a crash in between leaves an older copy, which _stored() ignores
             st.atomic_write(
                 self.cfg.state_dir / "bundle.json",
@@ -322,7 +348,7 @@ class Agent:
     # ------------------------------------------------------------------ status / loop
 
     def _status(self, state: str | None = None) -> None:
-        body = {
+        body: dict[str, Any] = {
             "state": state or ("ok" if self.detail == "ok" else "degraded"),
             "detail": self.detail,
             "last_pull": _iso(self.last_pull),
@@ -331,6 +357,8 @@ class Agent:
             "dns_block_skipped": self.dns_skipped,  # signed dns_block rules NOT enforced
             "agent_version": VERSION,
         }
+        if self.telemetry is not None:
+            body["telemetry"] = self.telemetry.public()
         try:
             self.cfg.status_path.parent.mkdir(parents=True, exist_ok=True)
             st.atomic_write(self.cfg.status_path, json.dumps(body).encode(), 0o644)

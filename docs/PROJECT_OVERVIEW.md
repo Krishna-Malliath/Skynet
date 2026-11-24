@@ -212,7 +212,7 @@ Other open risks in the register that have no ADR yet (R-09 to R-16) include: ve
 | Missing | Notes |
 |---|---|
 | **Frontend dashboard** | Only the API behind it exists |
-| **Event shipper (WAF to cloud)** | The agent does not upload events or heartbeats yet. Today the cloud can receive events, but nothing sends them. Without it, the AI has no real data to learn from |
+| **Event shipper (WAF to cloud)** | Built (guard-post `telemetry.py`): tails the ModSecurity JSON audit log, spools durably, ships idempotent batches and a heartbeat. Proven ONLY in the Docker CI prototype with a mock cloud (payloads validated against the real cloud models), not on a real server and not against a live cloud. Needs real traffic before the AI has real data to learn from |
 | **Android agent** | Postponed by decision (ADR-006) |
 | **Billing, plans, onboarding** | Not started |
 | **Key management service (KMS/Vault) and key rotation** | Keys are plain environment values |
