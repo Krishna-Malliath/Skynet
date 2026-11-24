@@ -20,6 +20,7 @@ from typing import Any
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+import experiments
 import render_rules
 from node_cmd import CONTAINER
 
@@ -288,6 +289,20 @@ def run(docker: str, node: render_rules.Node, rules_dir: Path) -> None:
     wc = sh(docker, "exec", CONTAINER, "sh", "-c", "wc -l < /var/log/nginx/modsec_audit.log")
     results["notes"]["audit_log_json_lines"] = wc.stdout.strip()
 
+    # 7. ReDoS experiment (data, not assertions; fatal only if UNBOUNDED). Runs last: it rewrites
+    # the node limits and the rules file, then restores production limits.
+    exp = experiments.run_experiments(
+        docker, CONTAINER, rules_dir, HEADER, req, sh, wait_ready, WAF, EVIDENCE
+    )
+    results["experiments"] = exp
+    results["redos_bound_status"] = exp["redos_bound_status"]
+    print(experiments.table(exp["rows"]))
+    check("nginx healthy after the ReDoS experiments", exp["healthy_at_end"])
+    check(
+        "ReDoS experiment: no accepted shape is UNBOUNDED under production limits",
+        exp["redos_bound_status"] != "UNBOUNDED", str(exp["unbounded_cells"]),
+    )  # fmt: skip
+
 
 def finish(docker: str) -> int:
     ex = (docker, "exec", CONTAINER)
@@ -308,8 +323,14 @@ def finish(docker: str) -> int:
     lat = results["latency_ms"]
     rows = "\n".join(f"| {c['status']} | {c['name']} |" for c in results["checks"])
     md = f"## WAF prototype (R-01)\n\n| result | check |\n|---|---|\n{rows}\n\n"
-    if not results.get("redos_limit_proven"):
-        md += "WARN: the PCRE match limit bounding a pathological regex is UNPROVEN.\n\n"
+    status = results.get("redos_bound_status", "NOT_RUN")
+    md += f"### redos_bound_status: **{status}**\n\n"
+    exp = results.get("experiments")
+    if exp:
+        md += experiments.table(exp["rows"]) + "\n"
+        md += f"slow with very high limits: {exp['slow_with_high_limits']}\n\n"
+        md += f"exploratory 1MB cells >5s under production: {exp['exploratory_1mb_unbounded']}\n\n"
+        md += "PCRE build: " + json.dumps(exp["diag"].get("ldd_module", "")) + "\n\n"
     if lat:
         md += (
             f"Latency over {lat['requests']} requests (ms, shared runner, indicative only): "

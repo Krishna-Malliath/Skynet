@@ -102,6 +102,33 @@ a trivial backend. Treat it as "no pathological overhead", not as a capacity num
 externally. Numbers are in `results.json`; this ADR deliberately does not copy a figure that a later
 run would contradict.
 
+## Experiment results (ReDoS bound, R-01/R-05)
+
+Status: NOT YET OBSERVED. Results appear in the CI step summary and `results.json`
+(`experiments`, `redos_bound_status`) of the first run containing `waf-prototype/experiments.py`;
+the orchestrator updates this ADR after that run. No figure is claimed here.
+
+Method (one CI run, nothing asserted except UNBOUNDED): 13 `@rx` shapes, each checked to be accepted by
+the cloud validator (unbounded repeat plus bounded repeats, bounded product 256, `\w+`/`\s+`/`.*`
+before a literal that never completes, 16-way alternation with a shared tail, anchored and
+unanchored, plus a literal control), each as a urlencoded POST of 10 KB, 100 KB and 1 MB on `ARGS`,
+single request, 20 s client timeout, under three node configs reached by rewriting
+`modsecurity.conf` and reloading: production (match 100000 / recursion 10000), very high
+(100000000 / 100000000), very low (1000 / 100). `SecRequestBodyNoFilesLimit` is raised to 1 MB during
+the experiment so 1 MB bodies reach the rules; only sizes <= 100 KB (what production allows) count for
+the classification, 1 MB is exploratory. The PCRE library, JIT symbols and package versions are
+recorded (`diag`); libmodsecurity has no runtime JIT switch, so JIT on/off is not compared.
+
+`redos_bound_status` meanings:
+- `PROVEN_BOUNDED`: a shape took > 1 s (or timed out) with very high limits and was < 1 s, or logged a
+  limit hit, with production limits. The node limits bound that shape.
+- `NO_SLOW_SHAPE_FOUND`: nothing > 1 s even with very high limits. Limits are irrelevant for accepted
+  shapes in this build; says nothing about other builds, or about CRS patterns.
+- `INCONCLUSIVE_SLOW_UNDER_PRODUCTION`: slow with high limits, 1-5 s with production and no limit log.
+- `UNBOUNDED`: a shape > 5 s (or timeout) under production limits at <= 100 KB. A real finding: the
+  validator caps are insufficient or the node limits are ineffective. The only fatal outcome; the job
+  fails after results and summary are written.
+
 ## Consequences
 
 - One inspection engine and one rule language (ModSecurity) end to end; the cloud validator,
