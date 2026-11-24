@@ -11,7 +11,7 @@ jobs:
         working-directory: cloud-brain
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
       - run: python ../scripts/check_lock.py . ../guard-post  # lockfile drift vs pyproject
@@ -27,7 +27,7 @@ jobs:
       REQUIRE_CROSSCHECK: "1"  # the drift tests must run, never skip
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
       # cloud-brain deps are installed only so tests/test_crosscheck.py can import gateway
@@ -66,7 +66,7 @@ jobs:
       SKYNET_DATABASE_URL: postgresql+psycopg://ci_user:ci_only_password@localhost:5432/ci_db
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
       - run: pip install --require-hashes -r requirements.txt
@@ -92,7 +92,7 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
       - run: pip install --require-hashes -r cloud-brain/requirements.txt
