@@ -10,7 +10,7 @@ jobs:
       run:
         working-directory: cloud-brain
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -26,7 +26,7 @@ jobs:
     env:
       REQUIRE_CROSSCHECK: "1"  # the drift tests must run, never skip
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -65,7 +65,7 @@ jobs:
       SKYNET_TEST_DATABASE_URL: postgresql+psycopg://ci_user:ci_only_password@localhost:5432/ci_db
       SKYNET_DATABASE_URL: postgresql+psycopg://ci_user:ci_only_password@localhost:5432/ci_db
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -80,7 +80,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: docker build -t skynet-cloud-brain:ci cloud-brain
       - run: docker build -t skynet-guard-post:ci guard-post
   waf-prototype:
@@ -91,7 +91,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
