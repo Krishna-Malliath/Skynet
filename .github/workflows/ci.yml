@@ -100,7 +100,7 @@ jobs:
       - run: pip install -e "cloud-brain[dev]" -e "guard-post[dev]"
       - run: ruff check --config cloud-brain/pyproject.toml waf-prototype
       - run: python waf-prototype/run_prototype.py
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: waf-prototype-results
