@@ -479,3 +479,33 @@ def test_startup_warning_when_sidless_allowed_outside_dev(
         prod = create_app(world.settings.model_copy(update=upd), world.app.state.limiter)
     prod.state.engine.dispose()
     assert "SIDLESS" in caplog.text
+
+
+def test_session_mfa_mismatch_refused_on_access_token(world: World) -> None:
+    tok = _login(world)
+    assert _me(world, tok["access_token"]) == 200
+    with world.db() as db:
+        db.scalars(select(User).where(User.email == "admin@a.test")).one().mfa_enabled = True
+        db.commit()
+    assert _me(world, tok["access_token"]) == 401
+
+
+def test_enabling_mfa_revokes_other_sessions_keeps_current(world: World) -> None:
+    from urllib.parse import parse_qs, urlparse
+
+    import pyotp
+
+    from conftest import FROZEN_NOW
+
+    cur, other = _login(world), _login(world)  # two password-only sessions
+    h = bearer(cur["access_token"])
+    uri = world.client.post("/auth/mfa/setup", json={"password": TEST_PASSWORD}, headers=h)
+    secret = parse_qs(urlparse(uri.json()["provisioning_uri"]).query)["secret"][0]
+    code = pyotp.TOTP(secret).at(FROZEN_NOW)
+    assert world.client.post("/auth/mfa/verify", json={"code": code}, headers=h).status_code == 200
+    assert _me(world, other["access_token"]) == 401  # stolen/old password-only session is dead
+    assert _refresh(world, other["refresh_token"]).status_code == 401
+    assert _me(world, cur["access_token"]) == 200  # the proving session is upgraded and kept
+    assert _refresh(world, cur["refresh_token"]).status_code == 200
+    reasons = {s.revoke_reason for s in world.rows(select(AuthSession)) if s.revoked_at}
+    assert reasons == {"mfa_enabled"}

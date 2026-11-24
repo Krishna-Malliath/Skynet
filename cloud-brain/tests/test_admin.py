@@ -192,6 +192,29 @@ def test_reset_mfa(
     assert "user.mfa_reset" in actions
 
 
+def test_reset_mfa_revokes_existing_sessions(
+    env: Path, monkeypatch: pytest.MonkeyPatch, db_url: str
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from gateway.models import AuthSession
+
+    assert _org() == 0 and _adm(env) == 0
+    (u,) = _q(db_url, select(User))
+    eng = create_engine(db_url)
+    try:
+        with Session(eng) as s:
+            s.add(AuthSession(user_id=u.id, org_id=u.org_id, mfa=False,
+                              expires_at=datetime.now(UTC) + timedelta(days=1)))
+            s.commit()
+    finally:
+        eng.dispose()
+    monkeypatch.setattr(admin, "_is_tty", lambda: True)
+    assert admin.main(["reset-mfa", "--email", "boss@acme.example"]) == 0
+    (sess,) = _q(db_url, select(AuthSession))
+    assert sess.revoked_at is not None and sess.revoke_reason == "mfa_reset"
+
+
 def test_prod_preflight_blocks_bootstrap(
     env: Path, monkeypatch: pytest.MonkeyPatch, db_url: str
 ) -> None:

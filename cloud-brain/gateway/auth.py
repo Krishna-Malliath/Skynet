@@ -11,7 +11,18 @@ from cryptography.fernet import InvalidToken
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
-from sqlalchemy import CursorResult, Result, Select, and_, case, delete, or_, select, update
+from sqlalchemy import (
+    CursorResult,
+    Result,
+    Select,
+    and_,
+    case,
+    delete,
+    or_,
+    select,
+    true,
+    update,
+)
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 from starlette.datastructures import MutableHeaders
@@ -275,12 +286,19 @@ def _start_session(db: Session, settings: Settings, user: User) -> tuple[TokenOu
     return TokenOut(access_token=access, refresh_token=raw), str(sess.id)
 
 
-def revoke_user_sessions(db: Session, user_id: uuid.UUID, reason: str) -> int:
-    """Revoke every live session of a user (no commit). Call it from any future password change,
-    role change or deactivation path; get_principal then refuses their access tokens at once."""
+def revoke_user_sessions(
+    db: Session, user_id: uuid.UUID, reason: str, keep: uuid.UUID | None = None
+) -> int:
+    """Revoke every live session of a user except `keep` (no commit). Used by MFA reset/enrol;
+    call it from any future password change, role change or deactivation path too:
+    get_principal then refuses their access tokens at once."""
     res = db.execute(
         update(AuthSession)
-        .where(AuthSession.user_id == user_id, AuthSession.revoked_at.is_(None))
+        .where(
+            AuthSession.user_id == user_id,
+            AuthSession.revoked_at.is_(None),
+            AuthSession.id != keep if keep else true(),
+        )
         .values(revoked_at=datetime.now(UTC), revoke_reason=reason)
     )
     return _rowcount(res)
@@ -490,6 +508,7 @@ def get_principal(
             or sess.revoked_at is not None
             or sess.user_id != user.id
             or _aware(sess.expires_at) <= datetime.now(UTC)
+            or sess.mfa != user.mfa_enabled  # MFA state changed since login: log in again
         ):
             raise _unauthorized()
     return Principal(user.id, user.org_id, user.role, user.email, sid)
@@ -731,5 +750,10 @@ def mfa_verify(
     # Step burn + enable + counter reset commit together (audit() commits once).
     user.mfa_enabled = True
     _mfa_reset(db, user)
+    # Password-only sessions (a stolen one included) must not outlive enrolment. The caller just
+    # proved TOTP, so its own session is upgraded in place and kept.
+    if p.sid is not None:
+        db.execute(update(AuthSession).where(AuthSession.id == p.sid).values(mfa=True))
+    revoke_user_sessions(db, user.id, "mfa_enabled", keep=p.sid)
     audit(db, request, "user.mfa_enabled", user)
     return {"mfa_enabled": True}

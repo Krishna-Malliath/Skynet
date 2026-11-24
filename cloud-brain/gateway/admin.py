@@ -24,6 +24,7 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from gateway.auth import revoke_user_sessions
 from gateway.models import AuditLog, Organization, User
 from gateway.preflight import problems
 from gateway.security import encrypt_secret, hash_password
@@ -180,6 +181,7 @@ def reset_mfa(db: Session, settings: Settings, email: str) -> int:
     user.mfa_last_step = None
     user.mfa_failed_count = 0
     user.mfa_locked_until = None
+    revoke_user_sessions(db, user.id, "mfa_reset")  # old sessions must not survive the reset
     _audit(db, user.org_id, "user.mfa_reset", "user", user.id)
     try:
         _show_mfa(secret, user.email)

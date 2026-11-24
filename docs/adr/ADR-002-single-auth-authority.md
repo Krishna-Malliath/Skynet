@@ -27,6 +27,7 @@ Added `auth_sessions` + `refresh_tokens` tables, `POST /auth/refresh`, `/auth/lo
 ## What stays open
 - Frontend side: no BFF / httpOnly-cookie flow yet (the dev demo keeps the access token in sessionStorage and does not use the refresh token); no device/session management UI; no admin endpoint yet calls `revoke_user_sessions` (password change, role change, deactivation do not exist as endpoints).
 - Purged used rows lose reuse detection: once a token passes its idle expiry (24 h) and is purged, replaying it is an unknown token (generic 401, no family revoke); it was refused anyway because expired.
-- Later: session list / device management; step-up auth for sensitive actions; a BFF httpOnly-cookie flow needs CSRF protection; revoke other sessions on MFA enrolment and password change.
+- Done: MFA enrolment revokes other sessions; admin `reset-mfa` revokes all; an MFA-state mismatch is refused on access and refresh.
+- Later: session list / device management; step-up auth for sensitive actions; a BFF httpOnly-cookie flow needs CSRF protection; revoke other sessions on password change (no such endpoint yet).
 - Revocation is per session (`sid`), not per access-token `jti`; sid-less pre-0013 tokens cannot be revoked individually (max 15 min).
 - Owner sign-off.
